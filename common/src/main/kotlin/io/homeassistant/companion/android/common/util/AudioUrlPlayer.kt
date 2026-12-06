@@ -83,6 +83,8 @@ class AudioUrlPlayer @VisibleForTesting constructor(
     @OptIn(UnstableApi::class)
     fun playAudio(url: String, isAssistant: Boolean = true, timeout: Duration? = null): Flow<PlaybackState> =
         callbackFlow {
+            // A reply player can be created before the Bluetooth route is decided; its audio type depends on it
+            if (isAssistant) BluetoothVoiceRoute.awaitDecision()
             if (!canPlayMusic(isAssistant)) {
                 close()
                 return@callbackFlow
@@ -107,6 +109,7 @@ class AudioUrlPlayer @VisibleForTesting constructor(
                                         trySend(PlaybackState.READY)
                                         request = requestFocus(isAssistant)
                                         play()
+                                        if (isAssistant) BluetoothVoiceRoute.replyStarted()
                                         trySend(PlaybackState.PLAYING)
                                     }
                                 }
@@ -119,6 +122,7 @@ class AudioUrlPlayer @VisibleForTesting constructor(
 
                                 Player.STATE_ENDED -> {
                                     Timber.d("Stream playback ended")
+                                    BluetoothVoiceRoute.replyFinished()
                                     trySend(PlaybackState.STOP_PLAYING)
                                 }
 
@@ -149,6 +153,7 @@ class AudioUrlPlayer @VisibleForTesting constructor(
             awaitClose {
                 Timber.d("Flow closed, releasing player")
                 releasePlayer(player, request)
+                BluetoothVoiceRoute.replyFinished()
             }
         }.flowOn(Dispatchers.Main)
 
