@@ -1,0 +1,173 @@
+From: fork-keeper
+Subject: [PATCH] Show what Assist heard and answered on the Android Auto screen
+
+While the phone is connected to Android Auto, Assist shows what it heard (the speech-to-text transcript) and then its answer as a car notification, so a misheard command is visible on the car screen. Uses the CarAppExtender route that car_ui push notifications already take; nothing is posted without a car connection.
+---
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+index c9a32d3..0e2a5eb 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+@@ -78,6 +78,14 @@ class AssistViewModel internal constructor(
+         application: Application,
+     ) : this(serverManager, initialAudioStrategy, audioUrlPlayer, chimeUseCase, application, Dispatchers.Default)
+ 
++    /** Mirrors what Assist heard and answered to the Android Auto screen. */
++    private val carNotifier = CarAssistNotifier(application).also { it.start() }
++
++    override fun onCleared() {
++        carNotifier.stop()
++        super.onCleared()
++    }
++
+     @AssistedFactory
+     interface Factory {
+         fun create(audioStrategy: AssistAudioStrategy): AssistViewModel
+@@ -484,6 +492,7 @@ class AssistViewModel internal constructor(
+     private fun runAssistPipeline(text: String?) {
+         val isVoice = text == null
+         stopPlayback()
++        carNotifier.newRequest()
+ 
+         val userMessage = text?.let { AssistMessage(it, isInput = true) } ?: AssistMessage.placeholder(isInput = true)
+         _conversation.add(userMessage)
+@@ -501,6 +510,11 @@ class AssistViewModel internal constructor(
+         ) { event ->
+             when (event) {
+                 is AssistEvent.Message -> {
++                    if (event is AssistEvent.Message.Input) {
++                        carNotifier.onHeard(event.message.trim())
++                    } else {
++                        carNotifier.onAnswer(event.message.trim())
++                    }
+                     _conversation.indexOf(message).takeIf { pos -> pos >= 0 }?.let { index ->
+                         val isInput = event is AssistEvent.Message.Input
+                         val isError = event is AssistEvent.Message.Error
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/CarAssistNotifier.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/CarAssistNotifier.kt
+new file mode 100644
+index 0000000..fd89897
+--- /dev/null
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/CarAssistNotifier.kt
+@@ -0,0 +1,109 @@
++package io.homeassistant.companion.android.assist
++
++import android.annotation.SuppressLint
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.ComponentName
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import androidx.car.app.connection.CarConnection
++import androidx.car.app.notification.CarAppExtender
++import androidx.car.app.notification.CarPendingIntent
++import androidx.core.app.NotificationCompat
++import androidx.core.app.NotificationManagerCompat
++import androidx.lifecycle.Observer
++import io.homeassistant.companion.android.common.R as commonR
++import io.homeassistant.companion.android.vehicle.HaCarAppService
++import timber.log.Timber
++
++private const val CHANNEL_ID = "assist_car"
++private const val NOTIFICATION_ID = 0x4A55 // one at a time: each request replaces the last
++private const val TIMEOUT_MS = 60_000L
++
++/**
++ * Shows what Assist heard, and then its answer, on the Android Auto screen while the phone is
++ * connected to a car: "Heard: play my liked songs", updated to the reply when it arrives.
++ *
++ * Android Auto only shows notifications that carry a [CarAppExtender], the same way `car_ui: true`
++ * push notifications reach the car. Without a car connection nothing is posted.
++ */
++class CarAssistNotifier(private val context: Context) {
++    private var carConnection: CarConnection? = null
++    private var connectionType = CarConnection.CONNECTION_TYPE_NOT_CONNECTED
++    private val observer = Observer<Int> { connectionType = it }
++    private var heard: String? = null
++
++    /** Start following the car connection. Call on the main thread. */
++    fun start() {
++        if (carConnection != null) return
++        try {
++            carConnection = CarConnection(context).also { it.type.observeForever(observer) }
++        } catch (e: Exception) {
++            Timber.w(e, "Car connection unavailable, Assist will not show in the car")
++        }
++    }
++
++    fun stop() {
++        carConnection?.type?.removeObserver(observer)
++        carConnection = null
++    }
++
++    private val inCar get() = connectionType != CarConnection.CONNECTION_TYPE_NOT_CONNECTED
++
++    /** Forget the previous request's transcript; call when a new request starts. */
++    fun newRequest() {
++        heard = null
++    }
++
++    /** The transcript of what the user said. */
++    fun onHeard(text: String) {
++        heard = text
++        show(title = context.getString(commonR.string.assist_car_heard), text = text)
++    }
++
++    /** Assist's answer, or the error it gave. */
++    fun onAnswer(text: String) {
++        val said = heard
++        if (said == null) {
++            show(title = context.getString(commonR.string.assist), text = text)
++        } else {
++            show(title = context.getString(commonR.string.assist_car_heard_with, said), text = text)
++        }
++    }
++
++    @SuppressLint("MissingPermission") // areNotificationsEnabled() is checked first
++    private fun show(title: String, text: String) {
++        if (!inCar || text.isBlank()) return
++        val manager = NotificationManagerCompat.from(context)
++        if (!manager.areNotificationsEnabled()) return
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            context.getSystemService(NotificationManager::class.java).createNotificationChannel(
++                NotificationChannel(
++                    CHANNEL_ID,
++                    context.getString(commonR.string.assist_car_channel),
++                    NotificationManager.IMPORTANCE_HIGH,
++                ),
++            )
++        }
++        val carIntent = Intent(Intent.ACTION_VIEW).apply {
++            component = ComponentName(context, HaCarAppService::class.java)
++        }
++        val carExtender = CarAppExtender.Builder().setContentIntent(
++            CarPendingIntent.getCarApp(context, carIntent.hashCode(), carIntent, PendingIntent.FLAG_IMMUTABLE),
++        )
++        val notification = NotificationCompat.Builder(context, CHANNEL_ID)
++            .setSmallIcon(commonR.drawable.ic_stat_ic_notification)
++            .setContentTitle(title)
++            .setContentText(text)
++            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
++            .setCategory(NotificationCompat.CATEGORY_STATUS)
++            .setPriority(NotificationCompat.PRIORITY_HIGH)
++            .setAutoCancel(true)
++            .setTimeoutAfter(TIMEOUT_MS)
++            .extend(carExtender.build())
++            .build()
++        manager.notify(NOTIFICATION_ID, notification)
++    }
++}
+diff --git a/common/src/main/res/values/strings.xml b/common/src/main/res/values/strings.xml
+index 980c007..26a83b6 100644
+--- a/common/src/main/res/values/strings.xml
++++ b/common/src/main/res/values/strings.xml
+@@ -1275,6 +1275,9 @@
+     <string name="no_assist_support_conversation">conversation</string>
+     <string name="no_assist_support_assist_pipeline">Assist pipeline</string>
+     <string name="assist">Assist</string>
++    <string name="assist_car_heard">Heard</string>
++    <string name="assist_car_heard_with">Heard: %1$s</string>
++    <string name="assist_car_channel">Assist in the car</string>
+     <string name="assist_for_android">Assist for Android</string>
+     <string name="assist_connnect">Assist couldn\'t reach Home Assistant, check your connection</string>
+     <string name="assist_change_pipeline">Change assistant</string>
