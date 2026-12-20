@@ -1,0 +1,199 @@
+From: fork-keeper
+Subject: [PATCH] Open the microphone during the chime and show when Assist listens
+
+The microphone now opens while the listening chime plays, so it is ready the moment the chime ends; opening it afterwards lost the first words on a Bluetooth headset. Audio heard during the chime is dropped. While Android Auto is connected, the car screen shows "Listening..." as soon as the first audio after the chime arrives.
+---
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+index 0e2a5eb..75ce3be 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+@@ -478,6 +478,7 @@ class AssistViewModel internal constructor(
+                 beforeRecording = {
+                     if (trigger != AssistTrigger.ScreenUi) chimeUseCase.playListeningChimeIfEnabled()
+                 },
++                onListening = { viewModelScope.launch { carNotifier.onListening() } },
+             )
+         }
+         inputMode = AssistInputMode.VOICE_ACTIVE
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/CarAssistNotifier.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/CarAssistNotifier.kt
+index fd89897..1a6fe80 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/CarAssistNotifier.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/CarAssistNotifier.kt
+@@ -24,7 +24,8 @@ private const val TIMEOUT_MS = 60_000L
+ 
+ /**
+  * Shows what Assist heard, and then its answer, on the Android Auto screen while the phone is
+- * connected to a car: "Heard: play my liked songs", updated to the reply when it arrives.
++ * connected to a car: "Listening" once the microphone hears audio, then "Heard: play my liked songs",
++ * updated to the reply when it arrives.
+  *
+  * Android Auto only shows notifications that carry a [CarAppExtender], the same way `car_ui: true`
+  * push notifications reach the car. Without a car connection nothing is posted.
+@@ -57,6 +58,14 @@ class CarAssistNotifier(private val context: Context) {
+         heard = null
+     }
+ 
++    /** The microphone receives audio: the user can speak now. */
++    fun onListening() {
++        show(
++            title = context.getString(commonR.string.assist_car_listening),
++            text = context.getString(commonR.string.assist_car_speak_now),
++        )
++    }
++
+     /** The transcript of what the user said. */
+     fun onHeard(text: String) {
+         heard = text
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+index 8cd4a6d..7934a7f 100644
+--- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+@@ -34,6 +34,7 @@ import io.mockk.unmockkAll
+ import io.mockk.verify
+ import java.net.URL
+ import kotlin.time.Duration.Companion.seconds
++import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.CoroutineDispatcher
+ import kotlinx.coroutines.ExperimentalCoroutinesApi
+ import kotlinx.coroutines.awaitCancellation
+@@ -58,6 +59,7 @@ import org.junit.jupiter.api.extension.ExtendWith
+ 
+ private const val CHIME = "chime"
+ private const val CAPTURE = "capture"
++private const val CHIME_STOPPED = "chime stopped"
+ 
+ @OptIn(ExperimentalCoroutinesApi::class)
+ @ExtendWith(MainDispatcherJUnit5Extension::class)
+@@ -794,18 +796,63 @@ class AssistViewModelTest {
+         }
+ 
+         @Test
+-        fun `Given chime playing when listening stops then do not capture audio`() = runTest {
++        fun `Given chime playing when listening stops then stop the chime and the microphone`() = runTest {
+             coEvery { chimeUseCase.playListeningChimeIfEnabled() } coAnswers {
+                 events += CHIME
+-                awaitCancellation()
++                try {
++                    awaitCancellation()
++                } finally {
++                    events += CHIME_STOPPED
++                }
+             }
+             viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true, audioStrategy = audioStrategy)
+             runCurrent()
++            // The microphone opens while the chime plays, so it is ready when the chime ends.
++            assertEquals(listOf(CHIME, CAPTURE), events)
+ 
+             viewModel.onMicrophoneInput(AssistTrigger.ScreenUi) // Stops listening while the chime is playing
+             runCurrent()
+ 
+-            assertEquals(listOf(CHIME), events)
++            assertEquals(listOf(CHIME, CAPTURE, CHIME_STOPPED), events)
++        }
++
++        @Test
++        fun `Given chime playing when the microphone hears audio then send only the audio after the chime`() = runTest {
++            val chimeDone = CompletableDeferred<Unit>()
++            coEvery { chimeUseCase.playListeningChimeIfEnabled() } coAnswers { chimeDone.await() }
++            val samples = MutableSharedFlow<ShortArray>()
++            val pipelineEvents = MutableSharedFlow<AssistPipelineEvent>()
++            coEvery {
++                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
++            } returns pipelineEvents
++            val sent = mutableListOf<ByteArray>()
++            coEvery { webSocketRepository.sendVoiceData(any(), capture(sent)) } returns true
++            val heardStrategy = object : AssistAudioStrategy by audioStrategy {
++                override val audioData: Flow<ShortArray> = samples
++            }
++            viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true, audioStrategy = heardStrategy)
++            runCurrent()
++            pipelineEvents.emit(
++                AssistPipelineEvent(
++                    type = AssistPipelineEventType.RUN_START,
++                    data = AssistPipelineRunStart(
++                        pipeline = "test-pipeline",
++                        language = "en",
++                        runnerData = mapOf("stt_binary_handler_id" to 42),
++                    ),
++                ),
++            )
++            runCurrent()
++
++            samples.emit(shortArrayOf(1)) // The chime itself, heard by the microphone
++            runCurrent()
++            chimeDone.complete(Unit)
++            runCurrent()
++            samples.emit(shortArrayOf(2)) // The user's first word
++            runCurrent()
++
++            assertEquals(1, sent.size)
++            assertEquals(listOf<Byte>(2, 0), sent.single().toList())
+         }
+ 
+         @Test
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+index f8f9838..03e4ff8 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+@@ -29,6 +29,7 @@ import kotlin.time.Duration.Companion.seconds
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.CoroutineStart
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.ExperimentalCoroutinesApi
+ import kotlinx.coroutines.Job
+@@ -356,10 +357,17 @@ abstract class AssistViewModelBase(
+      *
+      * @param onError called on the main thread when capturing or sending audio fails. A recording
+      * that was stopped or replaced by a new one no longer reports its errors.
+-     * @param beforeRecording runs before audio capture starts. Stopping the recording cancels it.
++     * @param beforeRecording runs while the microphone opens, such as the listening chime; audio heard
++     * before it finishes is dropped. Stopping the recording cancels it.
++     * @param onListening called once, on the audio dispatcher, when the first audio after
++     * [beforeRecording] arrives: the moment the user can start speaking.
+      */
+     @VisibleForTesting(otherwise = PROTECTED)
+-    fun setupRecorder(onError: (Throwable) -> Unit, beforeRecording: suspend () -> Unit = {}) {
++    fun setupRecorder(
++        onError: (Throwable) -> Unit,
++        beforeRecording: suspend () -> Unit = {},
++        onListening: () -> Unit = {},
++    ) {
+         Timber.d("Setting up recorder")
+         val sttReadyDeferred = CompletableDeferred<Int>()
+         sttReady = sttReadyDeferred
+@@ -373,11 +381,19 @@ abstract class AssistViewModelBase(
+         producerJob = viewModelScope.launch(audioDispatcher) {
+             // A Bluetooth hands-free device that started the session must be listening before the chime
+             BluetoothVoiceRoute.awaitReady()
+-            beforeRecording()
++            // Open the microphone while the chime plays: opening it only afterwards takes long enough on a
++            // Bluetooth headset to lose the first words. What it hears during the chime is dropped.
++            val chime = launch(start = CoroutineStart.UNDISPATCHED) { beforeRecording() }
++            var listening = false
+             audioStrategy.audioData.catch {
+                 Timber.e(it, "Error collecting audio data")
+                 reportError(it)
+             }.collect { samples ->
++                if (!chime.isCompleted) return@collect
++                if (!listening) {
++                    listening = true
++                    onListening()
++                }
+                 audioChannel.send(samples.toAudioBytes())
+             }
+         }.apply {
+diff --git a/common/src/main/res/values/strings.xml b/common/src/main/res/values/strings.xml
+index 26a83b6..dee7993 100644
+--- a/common/src/main/res/values/strings.xml
++++ b/common/src/main/res/values/strings.xml
+@@ -1278,6 +1278,8 @@
+     <string name="assist_car_heard">Heard</string>
+     <string name="assist_car_heard_with">Heard: %1$s</string>
+     <string name="assist_car_channel">Assist in the car</string>
++    <string name="assist_car_listening">Listening…</string>
++    <string name="assist_car_speak_now">Speak now</string>
+     <string name="assist_for_android">Assist for Android</string>
+     <string name="assist_connnect">Assist couldn\'t reach Home Assistant, check your connection</string>
+     <string name="assist_change_pipeline">Change assistant</string>

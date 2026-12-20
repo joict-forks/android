@@ -11,3 +11,5 @@ patches:
     upstream: https://github.com/home-assistant/android/issues/6433
   - file: 0002-show-assist-on-the-android-auto-screen.patch
     why: While the phone is connected to Android Auto, Assist shows what it heard (the speech-to-text transcript) and then its answer as a car notification, so a misheard command from the motorcycle helmet is visible on the car screen. Uses the CarAppExtender route that car_ui push notifications already take; nothing is posted without a car connection.
+  - file: 0003-say-when-assist-is-listening.patch
+    why: The first words of a voice command were lost because the microphone only opened after the listening chime, which takes a moment on a Bluetooth headset. It now opens during the chime (what it hears then is dropped), and while Android Auto is connected the car screen shows "Listening..." when the first audio after the chime arrives, so the rider knows when to speak.
