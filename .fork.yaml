@@ -1,0 +1,7 @@
+# Managed by fork-keeper. Schema: https://github.com/jorisdejosselin/fork-keeper/blob/main/schema/fork.schema.json
+upstream: home-assistant/android
+why: 'The Companion app records Assist from the phone microphone even when a Bluetooth headset or helmet intercom starts it (upstream issue #6433), so voice commands from the motorcycle helmet are not understood. Built with our own Firebase project and push relay URL, so it receives Home Assistant push commands.'
+follow: release
+consumers:
+  - where: Pixel 7 via Obtainium
+    what: app-full-release APK from the release assets
