@@ -1,0 +1,1102 @@
+From: fork-keeper
+Subject: [PATCH] Record Assist from the Bluetooth headset that started it
+
+A headset, helmet intercom or watch that starts Assist (AT+BVRA / VOICE_COMMAND) expects the phone to open its voice link; upstream ignores it and records from the phone microphone, which is in a pocket on the motorcycle. From Nosion/android bt-voice-route (3 commits), rebased on 2026.12.3 with one conflict in AudioUrlPlayer resolved.
+---
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+index 64711dc4671..f1424d2ffdb 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+@@ -23,6 +23,7 @@ import io.homeassistant.companion.android.assist.ui.AssistSheet
+ import io.homeassistant.companion.android.common.assist.AssistViewModelBase
+ import io.homeassistant.companion.android.common.compose.theme.HATheme
+ import io.homeassistant.companion.android.common.data.servers.ServerManager
++import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import io.homeassistant.companion.android.common.util.SdkVersion
+ import io.homeassistant.companion.android.frontend.navigation.FrontendTarget
+ import io.homeassistant.companion.android.launch.LaunchActivity
+@@ -94,6 +95,7 @@ class AssistActivity : BaseActivity() {
+         updateShowWhenLocked()
+ 
+         if (savedInstanceState == null) {
++            intent.updateBluetoothVoiceRoute()
+             lifecycleScope.launch {
+                 if (!viewModel.isRegistered()) {
+                     startActivity(Intent(this@AssistActivity, LaunchActivity::class.java))
+@@ -205,6 +207,7 @@ class AssistActivity : BaseActivity() {
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
+         this.intent = intent
++        intent.updateBluetoothVoiceRoute()
+ 
+         val isLocked = getSystemService<KeyguardManager>()?.isKeyguardLocked ?: false
+         viewModel.onNewIntent(intent, contextIsLocked == isLocked, getLaunchTrigger())
+@@ -253,3 +256,11 @@ class AssistActivity : BaseActivity() {
+  */
+ internal fun Intent.isSystemAssistantLaunch(): Boolean =
+     getBooleanExtra(EXTRA_FROM_SYSTEM_ASSISTANT, false) || action in SYSTEM_ASSISTANT_ACTIONS
++
++/**
++ * Arms [BluetoothVoiceRoute] when a Bluetooth hands-free device opened Assist (`ACTION_VOICE_COMMAND`)
++ * and disarms it for any other launch, so only those sessions are routed through the device.
++ */
++internal fun Intent.updateBluetoothVoiceRoute() {
++    if (action == Intent.ACTION_VOICE_COMMAND) BluetoothVoiceRoute.arm() else BluetoothVoiceRoute.disarm()
++}
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt
+index 92afb916d57..9f4562d912e 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt
+@@ -52,6 +52,7 @@ class AssistAudioStrategyFactory @Inject constructor(
+         DefaultAssistAudioStrategy(
+             voiceAudioRecorder = voiceAudioRecorder,
+             audioManager = context.getSystemService(),
++            context = context.applicationContext,
+         )
+     }
+ }
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+index fdea880b8ed..c9a32d3a963 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+@@ -23,6 +23,7 @@ import io.homeassistant.companion.android.common.assist.AssistViewModelBase
+ import io.homeassistant.companion.android.common.data.servers.ServerManager
+ import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineResponse
+ import io.homeassistant.companion.android.common.util.AudioUrlPlayer
++import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import kotlin.time.Duration.Companion.seconds
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineDispatcher
+@@ -35,6 +36,9 @@ import timber.log.Timber
+ @VisibleForTesting
+ internal val CLOSE_INACTIVE = 30.seconds
+ 
++/** Shorter close delay after a session a Bluetooth headset or watch started: the phone is not in hand. */
++internal val CLOSE_INACTIVE_HEADSET = 5.seconds
++
+ /**
+  * What started the Assist interaction.
+  */
+@@ -249,18 +253,20 @@ class AssistViewModel internal constructor(
+     }
+ 
+     /**
+-     * Restarts the inactivity timer that closes the Assist dialog after [CLOSE_INACTIVE].
++     * Restarts the inactivity timer that closes the Assist dialog after [CLOSE_INACTIVE], or after
++     * [CLOSE_INACTIVE_HEADSET] when a Bluetooth hands-free device opened it.
+      *
+      * The timer only runs when the input mode is [AssistInputMode.VOICE_INACTIVE],
+      * TTS audio is not currently playing, and the last conversation message is not a
+      * placeholder (assistant finished processing).
+      *
+-     * Disabled for non wake word sessions to avoid auto-closing the dialog while the user
+-     * is interacting with hands.
++     * Only runs for wake word sessions and sessions a Bluetooth hands-free device started, to avoid
++     * auto-closing the dialog while the user is interacting with hands.
+      */
+     private fun restartInactivityTimer() {
+         inactivityTimerJob?.cancel()
+-        if (sessionTrigger !is AssistTrigger.WakeWord) return
++        val fromHeadset = sessionTrigger is AssistTrigger.SystemAssistant && BluetoothVoiceRoute.armed
++        if (sessionTrigger !is AssistTrigger.WakeWord && !fromHeadset) return
+         fun isInactive(): Boolean {
+             val shouldRun = when (inputMode) {
+                 AssistInputMode.VOICE_INACTIVE -> true
+@@ -280,7 +286,7 @@ class AssistViewModel internal constructor(
+         if (!isInactive()) return
+ 
+         inactivityTimerJob = viewModelScope.launch {
+-            delay(CLOSE_INACTIVE)
++            delay(if (fromHeadset) CLOSE_INACTIVE_HEADSET else CLOSE_INACTIVE)
+             if (isInactive()) {
+                 shouldFinish = true
+             } else {
+@@ -435,13 +441,17 @@ class AssistViewModel internal constructor(
+      * @param proactive true if proactive, null if not important, false if not
+      */
+     fun onMicrophoneInput(trigger: AssistTrigger, proactive: Boolean? = false) {
++        val stopsRecording = inputMode == AssistInputMode.VOICE_ACTIVE && proactive == false
++        // Someone starts a new recording on the phone: use the phone even if a Bluetooth device opened
++        // the dialog. Stopping a headset recording keeps the route, so its reply still reaches the device.
++        if (trigger == AssistTrigger.ScreenUi && !stopsRecording) BluetoothVoiceRoute.disarm()
+         if (!hasPermission) {
+             pendingPermissionTrigger = trigger
+             requestPermission?.let { it() }
+             return
+         }
+ 
+-        if (inputMode == AssistInputMode.VOICE_ACTIVE && proactive == false) {
++        if (stopsRecording) {
+             stopRecording()
+             return
+         }
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistBluetoothVoiceRouteTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistBluetoothVoiceRouteTest.kt
+new file mode 100644
+index 00000000000..e1582a8db5e
+--- /dev/null
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistBluetoothVoiceRouteTest.kt
+@@ -0,0 +1,38 @@
++package io.homeassistant.companion.android.assist
++
++import android.content.Intent
++import dagger.hilt.android.testing.HiltTestApplication
++import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
++import org.junit.After
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(application = HiltTestApplication::class)
++class AssistBluetoothVoiceRouteTest {
++
++    @After
++    fun tearDown() {
++        BluetoothVoiceRoute.disarm()
++    }
++
++    @Test
++    fun `Given Assist opened by a Bluetooth headset when updating the route then it is armed`() {
++        Intent(Intent.ACTION_VOICE_COMMAND).updateBluetoothVoiceRoute()
++
++        assertTrue(BluetoothVoiceRoute.armed)
++    }
++
++    @Test
++    fun `Given an armed route when Assist is opened another way then it is disarmed`() {
++        Intent(Intent.ACTION_VOICE_COMMAND).updateBluetoothVoiceRoute()
++
++        Intent(Intent.ACTION_ASSIST).updateBluetoothVoiceRoute()
++
++        assertFalse(BluetoothVoiceRoute.armed)
++    }
++}
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+index af82b189d91..8cd4a6d0a31 100644
+--- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+@@ -24,6 +24,7 @@ import io.homeassistant.companion.android.common.data.websocket.impl.entities.Ge
+ import io.homeassistant.companion.android.common.data.websocket.impl.entities.StreamTtsOutputResponse
+ import io.homeassistant.companion.android.common.data.websocket.impl.entities.TtsOutputResponse
+ import io.homeassistant.companion.android.common.util.AudioUrlPlayer
++import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import io.homeassistant.companion.android.common.util.PlaybackState
+ import io.homeassistant.companion.android.testing.unit.MainDispatcherJUnit5Extension
+ import io.mockk.coEvery
+@@ -164,6 +165,7 @@ class AssistViewModelTest {
+ 
+     @AfterEach
+     fun tearDown() {
++        BluetoothVoiceRoute.disarm()
+         unmockkAll()
+     }
+ 
+@@ -245,6 +247,52 @@ class AssistViewModelTest {
+             assertTrue(viewModel.shouldFinish)
+         }
+ 
++        @Test
++        fun `Given opened by a Bluetooth headset when CLOSE_INACTIVE_HEADSET elapses then shouldFinish is true`() = runTest {
++            BluetoothVoiceRoute.arm()
++            viewModel = createAndInitialize(fromSystemAssistant = true)
++            runCurrent()
++
++            advanceTimeBy(CLOSE_INACTIVE_HEADSET)
++            runCurrent()
++
++            assertTrue(viewModel.shouldFinish)
++        }
++
++        @Test
++        fun `Given a headset recording when the microphone button stops it then the headset route is kept`() = runTest {
++            BluetoothVoiceRoute.arm()
++            viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true)
++            runCurrent()
++            viewModel.setInput(AssistViewModelBase.AssistInputMode.VOICE_ACTIVE)
++
++            viewModel.onMicrophoneInput(AssistTrigger.ScreenUi)
++
++            assertTrue(BluetoothVoiceRoute.armed)
++        }
++
++        @Test
++        fun `Given opened as system assistant without a headset when CLOSE_INACTIVE elapses then shouldFinish is false`() = runTest {
++            viewModel = createAndInitialize(fromSystemAssistant = true)
++            runCurrent()
++
++            advanceTimeBy(CLOSE_INACTIVE + 1.seconds)
++            runCurrent()
++
++            assertFalse(viewModel.shouldFinish)
++        }
++
++        @Test
++        fun `Given opened by a Bluetooth headset when the microphone button is pressed then the headset route is disarmed`() = runTest {
++            BluetoothVoiceRoute.arm()
++            viewModel = createAndInitialize(fromSystemAssistant = true)
++            runCurrent()
++
++            viewModel.onMicrophoneInput(AssistTrigger.ScreenUi)
++
++            assertFalse(BluetoothVoiceRoute.armed)
++        }
++
+         @Test
+         fun `Given voice inactive mode and non-placeholder message when less than CLOSE_INACTIVE elapses then shouldFinish is false`() = runTest {
+             viewModel = createAndInitialize()
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt
+index a0010fe8865..4709218596a 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt
+@@ -1,9 +1,11 @@
+ package io.homeassistant.companion.android.common.assist
+ 
++import android.content.Context
+ import android.media.AudioManager
+ import androidx.media.AudioAttributesCompat
+ import androidx.media.AudioFocusRequestCompat
+ import androidx.media.AudioManagerCompat
++import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import timber.log.Timber
+ 
+ interface AssistAudioFocus {
+@@ -26,10 +28,13 @@ interface AssistAudioFocus {
+  * duck or pause while the assistant is active. Call [requestFocus] when the pipeline
+  * starts recording and [abandonFocus] when the pipeline completes.
+  *
+- * @param audioManager System audio manager. When `null`, both methods are no-ops,
++ * @param audioManager System audio manager. When `null`, focus is not requested or abandoned,
+  *   which allows callers to gracefully handle a missing audio service.
++ * @param context When set, a session that a Bluetooth hands-free device started is also routed
++ *   through that device ([BluetoothVoiceRoute]).
+  */
+-class AssistAudioFocusImpl(private val audioManager: AudioManager?) : AssistAudioFocus {
++class AssistAudioFocusImpl(private val audioManager: AudioManager?, private val context: Context? = null) :
++    AssistAudioFocus {
+ 
+     private var focusRequest: AudioFocusRequestCompat? = null
+     private val focusListener = AudioManager.OnAudioFocusChangeListener { /* Not used */ }
+@@ -41,6 +46,8 @@ class AssistAudioFocusImpl(private val audioManager: AudioManager?) : AssistAudi
+      * reuse the same request. Does nothing when [audioManager] is `null`.
+      */
+     override fun requestFocus() {
++        // Route the session through a Bluetooth hands-free device (watch, headset) when one is connected
++        context?.let { BluetoothVoiceRoute.acquire(it) }
+         if (audioManager == null) return
+         if (focusRequest == null) {
+             focusRequest = AudioFocusRequestCompat.Builder(AudioManagerCompat.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE).run {
+@@ -71,6 +78,8 @@ class AssistAudioFocusImpl(private val audioManager: AudioManager?) : AssistAudi
+      * Does nothing when [audioManager] is `null` or [requestFocus] was never called.
+      */
+     override fun abandonFocus() {
++        // Released after the reply has played; this is the fallback when there is no reply
++        if (context != null) BluetoothVoiceRoute.captureStopped()
+         if (audioManager == null || focusRequest == null) return
+         AudioManagerCompat.abandonAudioFocusRequest(audioManager, focusRequest!!)
+     }
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt
+index a3312433037..17bbc31fcbf 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt
+@@ -1,5 +1,6 @@
+ package io.homeassistant.companion.android.common.assist
+ 
++import android.content.Context
+ import android.media.AudioManager
+ import io.homeassistant.companion.android.common.util.VoiceAudioRecorder
+ import kotlinx.coroutines.flow.Flow
+@@ -37,9 +38,12 @@ interface AssistAudioStrategy : AssistAudioFocus {
+  * Audio focus is requested when [requestFocus] is called and abandoned when
+  * [abandonFocus] is called.
+  */
+-class DefaultAssistAudioStrategy(voiceAudioRecorder: VoiceAudioRecorder, audioManager: AudioManager? = null) :
+-    AssistAudioStrategy,
+-    AssistAudioFocus by AssistAudioFocusImpl(audioManager) {
++class DefaultAssistAudioStrategy(
++    voiceAudioRecorder: VoiceAudioRecorder,
++    audioManager: AudioManager? = null,
++    context: Context? = null,
++) : AssistAudioStrategy,
++    AssistAudioFocus by AssistAudioFocusImpl(audioManager, context) {
+ 
+     override val audioData: Flow<ShortArray> = voiceAudioRecorder.audioData
+ 
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt
+index d4e23f42a8e..7176e5f0ca3 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt
+@@ -8,6 +8,7 @@ import androidx.annotation.VisibleForTesting
+ import dagger.hilt.android.qualifiers.ApplicationContext
+ import io.homeassistant.companion.android.common.R
+ import io.homeassistant.companion.android.common.data.prefs.PrefsRepository
++import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import io.homeassistant.companion.android.common.util.SdkVersion
+ import java.io.IOException
+ import javax.inject.Inject
+@@ -108,14 +109,17 @@ class AssistChimeUseCase @VisibleForTesting constructor(
+ 
+ /**
+  * Same usage as the Assist voice responses (see AudioUrlPlayer), so the chime follows the assistant
+- * volume. [AudioAttributes.USAGE_ASSISTANT] requires API 26, older versions fall back to a sonification usage.
++ * volume, or the call volume when the session is routed through a Bluetooth hands-free device
++ * ([BluetoothVoiceRoute.routed]). [AudioAttributes.USAGE_ASSISTANT] requires API 26, older versions
++ * fall back to a sonification usage.
+  */
+ private fun listeningChimeAudioAttributes(): AudioAttributes = AudioAttributes.Builder()
+     .setUsage(
+-        if (SdkVersion.isAtLeast(Build.VERSION_CODES.O)) {
+-            AudioAttributes.USAGE_ASSISTANT
+-        } else {
+-            AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
++        when {
++            // Call audio is the only audio a Bluetooth hands-free device plays
++            BluetoothVoiceRoute.routed -> AudioAttributes.USAGE_VOICE_COMMUNICATION
++            SdkVersion.isAtLeast(Build.VERSION_CODES.O) -> AudioAttributes.USAGE_ASSISTANT
++            else -> AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+         },
+     )
+     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+index da30895f25d..f8f9838e095 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+@@ -18,6 +18,7 @@ import io.homeassistant.companion.android.common.data.websocket.impl.entities.As
+ import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineSttEnd
+ import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineTtsEnd
+ import io.homeassistant.companion.android.common.util.AudioUrlPlayer
++import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import io.homeassistant.companion.android.common.util.PlaybackState
+ import io.homeassistant.companion.android.common.util.VOICE_SAMPLE_RATE
+ import io.homeassistant.companion.android.common.util.toAudioBytes
+@@ -370,6 +371,8 @@ abstract class AssistViewModelBase(
+         }
+ 
+         producerJob = viewModelScope.launch(audioDispatcher) {
++            // A Bluetooth hands-free device that started the session must be listening before the chime
++            BluetoothVoiceRoute.awaitReady()
+             beforeRecording()
+             audioStrategy.audioData.catch {
+                 Timber.e(it, "Error collecting audio data")
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt
+index 6efc6adfae2..69d1be918c7 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt
+@@ -83,6 +83,8 @@ class AudioUrlPlayer @VisibleForTesting constructor(
+     @OptIn(UnstableApi::class)
+     fun playAudio(url: String, isAssistant: Boolean = true, timeout: Duration? = null): Flow<PlaybackState> =
+         callbackFlow {
++            // A reply player can be created before the Bluetooth route is decided; its audio type depends on it
++            if (isAssistant) BluetoothVoiceRoute.awaitDecision()
+             if (!canPlayMusic(isAssistant)) {
+                 close()
+                 return@callbackFlow
+@@ -107,6 +109,7 @@ class AudioUrlPlayer @VisibleForTesting constructor(
+                                         trySend(PlaybackState.READY)
+                                         request = requestFocus(isAssistant)
+                                         play()
++                                        if (isAssistant) BluetoothVoiceRoute.replyStarted()
+                                         trySend(PlaybackState.PLAYING)
+                                     }
+                                 }
+@@ -119,6 +122,7 @@ class AudioUrlPlayer @VisibleForTesting constructor(
+ 
+                                 Player.STATE_ENDED -> {
+                                     Timber.d("Stream playback ended")
++                                    BluetoothVoiceRoute.replyFinished()
+                                     trySend(PlaybackState.STOP_PLAYING)
+                                 }
+ 
+@@ -149,6 +153,7 @@ class AudioUrlPlayer @VisibleForTesting constructor(
+             awaitClose {
+                 Timber.d("Flow closed, releasing player")
+                 releasePlayer(player, request)
++                BluetoothVoiceRoute.replyFinished()
+             }
+         }.flowOn(Dispatchers.Main)
+ 
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRoute.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRoute.kt
+new file mode 100644
+index 00000000000..4dbc11523c2
+--- /dev/null
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRoute.kt
+@@ -0,0 +1,348 @@
++package io.homeassistant.companion.android.common.util
++
++import android.Manifest
++import android.annotation.SuppressLint
++import android.bluetooth.BluetoothAdapter
++import android.bluetooth.BluetoothDevice
++import android.bluetooth.BluetoothHeadset
++import android.bluetooth.BluetoothManager
++import android.bluetooth.BluetoothProfile
++import android.content.Context
++import android.content.pm.PackageManager
++import android.media.AudioDeviceInfo
++import android.media.AudioManager
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import androidx.annotation.MainThread
++import androidx.annotation.RequiresApi
++import androidx.core.content.ContextCompat
++import androidx.core.content.getSystemService
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.milliseconds
++import kotlin.time.Duration.Companion.seconds
++import kotlinx.coroutines.CompletableDeferred
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import timber.log.Timber
++
++/** How long to wait for the headset's own audio link after answering its voice request. */
++private val LINK_TIMEOUT = 4.seconds
++
++/** How long the audio system gets to route to the headset once its link is up. */
++private val ROUTE_TIMEOUT = 2.seconds
++private val POLL_INTERVAL = 50.milliseconds
++
++/** The headset reports the route slightly before audio flows. */
++private val SETTLE_DELAY = 200.milliseconds
++
++/** Release this long after recording stops when no reply starts playing. */
++private val RELEASE_FALLBACK = 15.seconds
++
++/** Release this long after the reply has played, so its tail is not cut off. */
++private val RELEASE_AFTER_REPLY = 800.milliseconds
++
++/**
++ * Routes an Assist session that a Bluetooth hands-free device started (headset, earbuds, a watch's
++ * phone assistant) through that device: its microphone records, and the reply plays as call audio,
++ * the only audio such devices play.
++ *
++ * The device asks for voice recognition (AT+BVRA) and Android starts the assistant with
++ * `ACTION_VOICE_COMMAND`. The device then waits for the phone to answer with
++ * [BluetoothHeadset.startVoiceRecognition], which also opens the call audio (SCO) link; without
++ * that answer it times out ("unable to connect") and the phone's own microphone is used.
++ *
++ * Usage: [arm] when Assist is opened by `ACTION_VOICE_COMMAND`, [disarm] when it is opened or used
++ * any other way. While armed, [acquire] at the start of each recording answers the device,
++ * [awaitReady] before creating the recorder waits for the link, the reply player waits for
++ * [awaitDecision] and reports [replyStarted] / [replyFinished], and [captureStopped] ends a session
++ * without a reply. Unarmed, every call does nothing, so sessions started on the screen keep using
++ * the phone even when a headset is connected.
++ *
++ * State changes happen on the main thread; [armed], [active] and [routed] may be read from any thread.
++ */
++object BluetoothVoiceRoute {
++    private val handler by lazy { Handler(Looper.getMainLooper()) }
++    private val releaseRunnable = Runnable { release() }
++
++    private var audioManager: AudioManager? = null
++    private var headsetSession: HeadsetVoiceSession? = null
++    private var communicationDeviceSet = false
++    private var captureDone = false
++    private var decided = CompletableDeferred<Unit>().apply { complete(Unit) }
++
++    /**
++     * Whether the current Assist dialog was opened by a Bluetooth hands-free device. Stays set through
++     * follow-up questions, so the dialog can close itself afterwards: nobody is holding the phone.
++     */
++    @Volatile
++    var armed = false
++        private set
++
++    /** Whether a session is being routed to the Bluetooth device (its link may not be up yet). */
++    @Volatile
++    var active = false
++        private set
++
++    /** Whether the Bluetooth device's audio link is up and selected: record from it and reply to it. */
++    @Volatile
++    var routed = false
++        private set
++
++    /** Marks the Assist dialog as opened by a Bluetooth hands-free device (`ACTION_VOICE_COMMAND`). */
++    @MainThread
++    fun arm() {
++        armed = true
++    }
++
++    /** Marks the Assist dialog as opened or used another way; ends a routed session. */
++    @MainThread
++    fun disarm() {
++        armed = false
++        release()
++    }
++
++    /**
++     * Starts routing the coming recording through the Bluetooth device, when [armed] and one is
++     * connected. Only answers the device's voice request: selecting the communication device right
++     * away makes the audio system open its own SCO link ("virtual call"), which stops the voice
++     * recognition session again, and both links fail. [awaitReady] selects it once the link is up.
++     */
++    @MainThread
++    fun acquire(context: Context) {
++        // A session still winding down (reply delay or fallback timer) must not swallow this one
++        release()
++        val am = context.getSystemService<AudioManager>()
++        val sco = if (armed && am != null && SdkVersion.isAtLeast(Build.VERSION_CODES.S)) am.scoDevice() else null
++        if (sco == null) return
++        audioManager = am
++        captureDone = false
++        decided = CompletableDeferred()
++        active = true
++        Timber.d("Routing Assist through Bluetooth device ${sco.productName}")
++        headsetSession = HeadsetVoiceSession(context.applicationContext, sco.address).also { it.start() }
++    }
++
++    /**
++     * Waits until the Bluetooth link carries audio and routes to it, or gives up and leaves the
++     * session on the phone, then sets [routed]. Returns immediately when no session is being routed or
++     * it is already routed.
++     */
++    suspend fun awaitReady() {
++        if (!active || routed || !SdkVersion.isAtLeast(Build.VERSION_CODES.S)) return
++        withContext(Dispatchers.Main) {
++            val am = audioManager
++            val session = headsetSession
++            if (!active || am == null || session == null) return@withContext
++            val linkUp = withTimeoutOrNull(LINK_TIMEOUT) { session.awaitLink() } == true
++            // A newer session may have replaced this one while waiting
++            if (headsetSession !== session) return@withContext
++            if (!linkUp) {
++                // The device did not take the voice session (for example a follow-up question after a
++                // watch closed its assistant) or its link did not come up. Selecting the device now
++                // would start a call link the device did not ask for: use the phone instead.
++                Timber.d("No audio link from the headset, using the phone")
++                release()
++                return@withContext
++            }
++            selectCommunicationDevice(am)
++            val ready = withTimeoutOrNull(ROUTE_TIMEOUT) { am.awaitScoRoute() } == true
++            if (headsetSession !== session) return@withContext
++            routed = ready
++            decided.complete(Unit)
++            if (!ready) {
++                Timber.w("Bluetooth audio route did not come up, using the phone")
++                release()
++            }
++        }
++    }
++
++    /**
++     * Suspends until the current session knows whether it is [routed], so a reply player created
++     * before that picks the right audio type. Returns at once when no session is being routed.
++     */
++    suspend fun awaitDecision() {
++        if (!active) return
++        withTimeoutOrNull(LINK_TIMEOUT + ROUTE_TIMEOUT + SETTLE_DELAY) { decided.await() }
++    }
++
++    /**
++     * Recording stopped; releases after [RELEASE_FALLBACK] unless a reply starts. May be called from
++     * any thread.
++     */
++    fun captureStopped() {
++        if (!active) return
++        handler.post {
++            if (active) {
++                captureDone = true
++                releaseAfter(RELEASE_FALLBACK)
++            }
++        }
++    }
++
++    /** A reply started playing: the session stays until [replyFinished]. */
++    @MainThread
++    fun replyStarted() {
++        if (active) handler.removeCallbacks(releaseRunnable)
++    }
++
++    /**
++     * A reply finished playing, or its player was closed. Releases shortly after, but only once the
++     * current session has stopped recording: the previous reply's player closing while a new
++     * session records must not end the new one.
++     */
++    @MainThread
++    fun replyFinished() {
++        if (active && captureDone) releaseAfter(RELEASE_AFTER_REPLY)
++    }
++
++    /** Ends the routed session and restores normal audio routing. */
++    @MainThread
++    fun release() {
++        // A release is only ever scheduled while active
++        if (!active) return
++        handler.removeCallbacks(releaseRunnable)
++        Timber.d("Releasing Bluetooth voice route")
++        headsetSession?.close()
++        headsetSession = null
++        if (communicationDeviceSet && SdkVersion.isAtLeast(Build.VERSION_CODES.S)) {
++            audioManager?.clearCommunicationDevice()
++        }
++        communicationDeviceSet = false
++        captureDone = false
++        routed = false
++        active = false
++        decided.complete(Unit)
++    }
++
++    private fun releaseAfter(delay: Duration) {
++        handler.removeCallbacks(releaseRunnable)
++        handler.postDelayed(releaseRunnable, delay.inWholeMilliseconds)
++    }
++
++    @RequiresApi(Build.VERSION_CODES.S)
++    private fun selectCommunicationDevice(am: AudioManager) {
++        val sco = am.scoDevice() ?: return
++        communicationDeviceSet = try {
++            am.setCommunicationDevice(sco)
++        } catch (e: IllegalArgumentException) {
++            Timber.w(e, "Failed to select ${sco.productName} as communication device")
++            false
++        }
++    }
++}
++
++@RequiresApi(Build.VERSION_CODES.S)
++private fun AudioManager.scoDevice(): AudioDeviceInfo? =
++    availableCommunicationDevices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
++
++@RequiresApi(Build.VERSION_CODES.S)
++private suspend fun AudioManager.awaitScoRoute(): Boolean {
++    while (communicationDevice?.type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) delay(POLL_INTERVAL)
++    delay(SETTLE_DELAY)
++    Timber.d("Bluetooth audio ready")
++    return true
++}
++
++/**
++ * One answer to a hands-free device's voice request: connects to the headset profile, starts voice
++ * recognition on the device with [address] (which opens its audio link) and stops it again on
++ * [close]. Main thread only.
++ */
++@SuppressLint("MissingPermission") // checked in start, and handled as SecurityException
++private class HeadsetVoiceSession(private val context: Context, private val address: String) {
++    private var adapter: BluetoothAdapter? = null
++    private var proxy: BluetoothProfile? = null
++    private var headset: BluetoothHeadset? = null
++    private var device: BluetoothDevice? = null
++    private var pending = false
++    private var started = false
++    private var closed = false
++
++    fun start() {
++        if (ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
++            PackageManager.PERMISSION_GRANTED
++        ) {
++            Timber.i("No BLUETOOTH_CONNECT permission, cannot answer the headset's voice request")
++            return
++        }
++        val bluetoothAdapter = context.getSystemService<BluetoothManager>()?.adapter ?: return
++        adapter = bluetoothAdapter
++        pending = true
++        val requested = bluetoothAdapter.getProfileProxy(context, listener, BluetoothProfile.HEADSET)
++        if (!requested) {
++            pending = false
++            Timber.w("Failed to get the Bluetooth headset profile")
++        }
++    }
++
++    /** Returns whether the device's audio link came up; false when it did not take the session. */
++    suspend fun awaitLink(): Boolean {
++        while (pending || started) {
++            if (started && isAudioConnected()) return true
++            delay(POLL_INTERVAL)
++        }
++        return false
++    }
++
++    fun close() {
++        closed = true
++        pending = false
++        val hs = headset
++        val dev = device
++        if (started && hs != null && dev != null) {
++            try {
++                hs.stopVoiceRecognition(dev)
++            } catch (e: SecurityException) {
++                Timber.w(e, "Failed to stop voice recognition on the headset")
++            }
++        }
++        started = false
++        headset = null
++        proxy?.let { adapter?.closeProfileProxy(BluetoothProfile.HEADSET, it) }
++        proxy = null
++    }
++
++    private val listener = object : BluetoothProfile.ServiceListener {
++        override fun onServiceConnected(profile: Int, connected: BluetoothProfile) {
++            proxy = connected
++            if (closed) {
++                // The session ended before the profile connected
++                close()
++                return
++            }
++            headset = connected as BluetoothHeadset
++            startOn(connected)
++        }
++
++        override fun onServiceDisconnected(profile: Int) {
++            headset = null
++            pending = false
++            started = false
++        }
++    }
++
++    private fun startOn(hs: BluetoothHeadset) {
++        pending = false
++        try {
++            // The device that asked is the one the audio system offers for calls
++            val dev = hs.connectedDevices.firstOrNull { it.address == address } ?: return
++            device = dev
++            started = hs.startVoiceRecognition(dev)
++            Timber.d("Voice recognition started on the headset: $started")
++        } catch (e: SecurityException) {
++            Timber.w(e, "Failed to start voice recognition on the headset")
++        }
++    }
++
++    private fun isAudioConnected(): Boolean = try {
++        val hs = headset
++        val dev = device
++        hs != null && dev != null && hs.isAudioConnected(dev)
++    } catch (e: SecurityException) {
++        Timber.w(e, "Failed to read the headset audio state")
++        false
++    }
++}
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt
+index af1de878944..3e147cd35c4 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt
+@@ -160,6 +160,8 @@ class VoiceAudioRecorder(
+      * Records from a new [AudioRecord] into [collector] until cancelled, then releases it.
+      */
+     private suspend fun record(collector: FlowCollector<ShortArray>) {
++        // When a Bluetooth hands-free device started this session, wait for its audio link first
++        BluetoothVoiceRoute.awaitReady()
+         val recorder = audioRecordFactory()
+ 
+         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+@@ -250,8 +252,10 @@ private class RecordingSession {
+  */
+ @SuppressLint("MissingPermission")
+ private fun createVoiceAudioRecord(): AudioRecord {
++    // VOICE_COMMUNICATION follows the communication device, a Bluetooth hands-free device when routed
++    val source = if (BluetoothVoiceRoute.routed) AudioSource.VOICE_COMMUNICATION else VOICE_AUDIO_SOURCE
+     try {
+-        val recorder = createAudioRecord(sampleRate = VOICE_SAMPLE_RATE, chunkSize = READ_CHUNK_SIZE)
++        val recorder = createAudioRecord(sampleRate = VOICE_SAMPLE_RATE, chunkSize = READ_CHUNK_SIZE, source = source)
+         if (recorder.state == AudioRecord.STATE_INITIALIZED) return recorder
+         Timber.w(
+             "AudioRecord at ${VOICE_SAMPLE_RATE}Hz failed to initialize current state ${recorder.state}, falling back to ${FALLBACK_SAMPLE_RATE}Hz",
+@@ -261,15 +265,15 @@ private fun createVoiceAudioRecord(): AudioRecord {
+         Timber.w(e, "AudioRecord does not support sample rate ${VOICE_SAMPLE_RATE}Hz")
+     }
+ 
+-    return createAudioRecord(sampleRate = FALLBACK_SAMPLE_RATE, chunkSize = FALLBACK_READ_CHUNK_SIZE)
++    return createAudioRecord(sampleRate = FALLBACK_SAMPLE_RATE, chunkSize = FALLBACK_READ_CHUNK_SIZE, source = source)
+ }
+ 
+ @SuppressLint("MissingPermission")
+-private fun createAudioRecord(sampleRate: Int, chunkSize: Int): AudioRecord {
++private fun createAudioRecord(sampleRate: Int, chunkSize: Int, source: Int): AudioRecord {
+     val minBuffer = AudioRecord.getMinBufferSize(sampleRate, VOICE_CHANNEL_CONFIG, VOICE_AUDIO_FORMAT)
+     val adjustedBufferSize = maxOf(minBuffer, chunkSize * 4)
+     return AudioRecord(
+-        VOICE_AUDIO_SOURCE,
++        source,
+         sampleRate,
+         VOICE_CHANNEL_CONFIG,
+         VOICE_AUDIO_FORMAT,
+diff --git a/common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt b/common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt
+new file mode 100644
+index 00000000000..46372d66f60
+--- /dev/null
++++ b/common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt
+@@ -0,0 +1,279 @@
++package io.homeassistant.companion.android.common.util
++
++import android.Manifest
++import android.app.Application
++import android.bluetooth.BluetoothAdapter
++import android.bluetooth.BluetoothDevice
++import android.bluetooth.BluetoothHeadset
++import android.bluetooth.BluetoothManager
++import android.bluetooth.BluetoothProfile
++import android.content.Context
++import android.media.AudioDeviceInfo
++import android.media.AudioManager
++import android.os.Looper
++import androidx.test.core.app.ApplicationProvider
++import dagger.hilt.android.testing.HiltTestApplication
++import io.homeassistant.companion.android.testing.unit.MainDispatcherJUnit4Rule
++import io.mockk.Runs
++import io.mockk.every
++import io.mockk.just
++import io.mockk.mockk
++import io.mockk.slot
++import io.mockk.verify
++import java.util.concurrent.TimeUnit
++import kotlin.time.Duration.Companion.milliseconds
++import kotlin.time.Duration.Companion.seconds
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.test.advanceTimeBy
++import kotlinx.coroutines.test.advanceUntilIdle
++import kotlinx.coroutines.test.runTest
++import org.junit.After
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Before
++import org.junit.Rule
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.annotation.Config
++
++@OptIn(ExperimentalCoroutinesApi::class)
++@RunWith(RobolectricTestRunner::class)
++@Config(application = HiltTestApplication::class, sdk = [34]) // Build.VERSION_CODES.UPSIDE_DOWN_CAKE
++class BluetoothVoiceRouteTest {
++
++    @get:Rule
++    val mainDispatcherRule = MainDispatcherJUnit4Rule()
++
++    private val sco = mockk<AudioDeviceInfo> {
++        every { type } returns AudioDeviceInfo.TYPE_BLUETOOTH_SCO
++        every { productName } returns "watch"
++        every { address } returns WATCH_ADDRESS
++    }
++    private var communicationDevice: AudioDeviceInfo? = null
++    private val audioManager = mockk<AudioManager>(relaxed = true) {
++        every { availableCommunicationDevices } returns listOf(sco)
++        every { communicationDevice } answers { this@BluetoothVoiceRouteTest.communicationDevice }
++        every { setCommunicationDevice(sco) } answers {
++            this@BluetoothVoiceRouteTest.communicationDevice = sco
++            true
++        }
++    }
++    private val device = mockk<BluetoothDevice> { every { address } returns WATCH_ADDRESS }
++    private val otherDevice = mockk<BluetoothDevice> { every { address } returns "00:00:00:00:00:02" }
++    private var audioConnected = false
++    private var voiceRecognitionAccepted = true
++    private val headset = mockk<BluetoothHeadset>(relaxed = true) {
++        every { connectedDevices } returns listOf(otherDevice, device)
++        every { startVoiceRecognition(device) } answers { voiceRecognitionAccepted }
++        every { isAudioConnected(device) } answers { audioConnected }
++    }
++    private val listener = slot<BluetoothProfile.ServiceListener>()
++
++    /** Whether the profile connects at once; false: the test calls [connectProfile], like a real device. */
++    private var connectImmediately = true
++    private val adapter = mockk<BluetoothAdapter> {
++        every { getProfileProxy(any(), capture(listener), BluetoothProfile.HEADSET) } answers {
++            if (connectImmediately) connectProfile()
++            true
++        }
++        every { closeProfileProxy(BluetoothProfile.HEADSET, any()) } just Runs
++    }
++    private lateinit var context: Context
++
++    @Before
++    fun setUp() {
++        val app = ApplicationProvider.getApplicationContext<Application>()
++        shadowOf(app).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
++        val bluetoothManager = mockk<BluetoothManager> { every { this@mockk.adapter } returns this@BluetoothVoiceRouteTest.adapter }
++        context = mockk {
++            every { applicationContext } answers { this@mockk }
++            every { getSystemService(AudioManager::class.java) } returns audioManager
++            every { getSystemService(BluetoothManager::class.java) } returns bluetoothManager
++            every { checkPermission(any(), any(), any()) } answers { app.checkPermission(firstArg(), secondArg(), thirdArg()) }
++        }
++    }
++
++    @After
++    fun tearDown() {
++        BluetoothVoiceRoute.disarm()
++    }
++
++    private fun connectProfile() {
++        listener.captured.onServiceConnected(BluetoothProfile.HEADSET, headset)
++    }
++
++    private fun idleMainLooper(duration: kotlin.time.Duration) {
++        shadowOf(Looper.getMainLooper()).idleFor(duration.inWholeMilliseconds, TimeUnit.MILLISECONDS)
++    }
++
++    @Test
++    fun `Given not armed when acquiring then the session stays on the phone`() = runTest {
++        BluetoothVoiceRoute.acquire(context)
++        BluetoothVoiceRoute.awaitReady()
++
++        assertFalse(BluetoothVoiceRoute.active)
++        verify(exactly = 0) { headset.startVoiceRecognition(any()) }
++    }
++
++    @Test
++    fun `Given armed when the headset link comes up then the device is selected only afterwards and records from it`() = runTest(mainDispatcherRule.testDispatcher) {
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++
++        verify { headset.startVoiceRecognition(device) }
++        verify(exactly = 0) { audioManager.setCommunicationDevice(any()) }
++
++        val waiting = launch { BluetoothVoiceRoute.awaitReady() }
++        advanceTimeBy(500.milliseconds)
++        verify(exactly = 0) { audioManager.setCommunicationDevice(any()) }
++
++        audioConnected = true
++        advanceUntilIdle()
++
++        assertTrue(waiting.isCompleted)
++        verify { audioManager.setCommunicationDevice(sco) }
++        assertTrue(BluetoothVoiceRoute.routed)
++    }
++
++    @Test
++    fun `Given the headset refuses the voice session when waiting then the phone is used`() = runTest(mainDispatcherRule.testDispatcher) {
++        voiceRecognitionAccepted = false
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++
++        BluetoothVoiceRoute.awaitReady()
++
++        assertFalse(BluetoothVoiceRoute.active)
++        assertFalse(BluetoothVoiceRoute.routed)
++        verify(exactly = 0) { audioManager.setCommunicationDevice(any()) }
++    }
++
++    @Test
++    fun `Given a session still recording when an old reply finishes then the session is kept`() = runTest {
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++
++        BluetoothVoiceRoute.replyFinished()
++        idleMainLooper(5.seconds)
++
++        assertTrue(BluetoothVoiceRoute.active)
++    }
++
++    @Test
++    fun `Given recording stopped when the reply finishes then the session is released`() = runTest {
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++
++        BluetoothVoiceRoute.captureStopped()
++        idleMainLooper(0.seconds)
++        BluetoothVoiceRoute.replyFinished()
++        idleMainLooper(1.seconds)
++
++        assertFalse(BluetoothVoiceRoute.active)
++        verify { headset.stopVoiceRecognition(device) }
++        assertTrue(BluetoothVoiceRoute.armed)
++    }
++
++    @Test
++    fun `Given a pending release when a new session starts then the new session answers the headset again`() = runTest {
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++        BluetoothVoiceRoute.captureStopped()
++        idleMainLooper(0.seconds)
++
++        BluetoothVoiceRoute.acquire(context)
++        idleMainLooper(20.seconds)
++
++        assertTrue(BluetoothVoiceRoute.active)
++        verify(exactly = 2) { headset.startVoiceRecognition(device) }
++    }
++
++    @Test
++    fun `Given a routed session when disarming then it is released`() = runTest {
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++
++        BluetoothVoiceRoute.disarm()
++
++        assertFalse(BluetoothVoiceRoute.active)
++        assertFalse(BluetoothVoiceRoute.armed)
++        verify { headset.stopVoiceRecognition(device) }
++    }
++
++    @Test
++    fun `Given the profile connects later when the link comes up then the session is routed`() = runTest(mainDispatcherRule.testDispatcher) {
++        connectImmediately = false
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++        val waiting = launch { BluetoothVoiceRoute.awaitReady() }
++        advanceTimeBy(300.milliseconds)
++
++        connectProfile()
++        audioConnected = true
++        advanceUntilIdle()
++
++        assertTrue(waiting.isCompleted)
++        assertTrue(BluetoothVoiceRoute.routed)
++    }
++
++    @Test
++    fun `Given the headset link never comes up when waiting then the phone is used without forcing a call link`() = runTest(mainDispatcherRule.testDispatcher) {
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++
++        BluetoothVoiceRoute.awaitReady()
++
++        assertFalse(BluetoothVoiceRoute.active)
++        assertFalse(BluetoothVoiceRoute.routed)
++        verify(exactly = 0) { audioManager.setCommunicationDevice(any()) }
++    }
++
++    @Test
++    fun `Given no Bluetooth permission when waiting then the phone is used`() = runTest(mainDispatcherRule.testDispatcher) {
++        shadowOf(ApplicationProvider.getApplicationContext<Application>()).denyPermissions(Manifest.permission.BLUETOOTH_CONNECT)
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++
++        BluetoothVoiceRoute.awaitReady()
++
++        assertFalse(BluetoothVoiceRoute.active)
++        verify(exactly = 0) { adapter.getProfileProxy(any(), any(), any()) }
++    }
++
++    @Test
++    fun `Given a reply player waiting for the route when the headset refuses then it is told the phone is used`() = runTest(mainDispatcherRule.testDispatcher) {
++        voiceRecognitionAccepted = false
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++        val player = launch { BluetoothVoiceRoute.awaitDecision() }
++        advanceTimeBy(1.seconds)
++        assertFalse(player.isCompleted)
++
++        BluetoothVoiceRoute.awaitReady()
++        advanceUntilIdle()
++
++        assertTrue(player.isCompleted)
++        assertFalse(BluetoothVoiceRoute.routed)
++    }
++
++    @Test
++    fun `Given a long reply when the fallback delay passes then the session is kept until the reply ends`() = runTest {
++        BluetoothVoiceRoute.arm()
++        BluetoothVoiceRoute.acquire(context)
++        BluetoothVoiceRoute.captureStopped()
++        idleMainLooper(0.seconds)
++
++        BluetoothVoiceRoute.replyStarted()
++        idleMainLooper(30.seconds)
++        assertTrue(BluetoothVoiceRoute.active)
++
++        BluetoothVoiceRoute.replyFinished()
++        idleMainLooper(1.seconds)
++        assertFalse(BluetoothVoiceRoute.active)
++    }
++}
++
++private const val WATCH_ADDRESS = "00:00:00:00:00:01"

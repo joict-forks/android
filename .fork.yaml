@@ -5,3 +5,7 @@ follow: release
 consumers:
   - where: Pixel 7 via Obtainium
     what: app-full-release APK from the release assets
+patches:
+  - file: 0001-record-assist-from-the-bluetooth-headset.patch
+    why: A headset, helmet intercom or watch that starts Assist (AT+BVRA / VOICE_COMMAND) expects the phone to open its voice link; upstream ignores it and records from the phone microphone, which is in a pocket on the motorcycle. From Nosion/android bt-voice-route (3 commits), rebased on 2026.12.3 with one conflict in AudioUrlPlayer resolved.
+    upstream: https://github.com/home-assistant/android/issues/6433
