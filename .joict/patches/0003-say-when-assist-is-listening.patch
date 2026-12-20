@@ -45,7 +45,7 @@ index fd89897..1a6fe80 100644
      fun onHeard(text: String) {
          heard = text
 diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
-index 8cd4a6d..7934a7f 100644
+index 8cd4a6d..1a667e1 100644
 --- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
 +++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
 @@ -34,6 +34,7 @@ import io.mockk.unmockkAll
@@ -64,7 +64,7 @@ index 8cd4a6d..7934a7f 100644
  
  @OptIn(ExperimentalCoroutinesApi::class)
  @ExtendWith(MainDispatcherJUnit5Extension::class)
-@@ -794,18 +796,63 @@ class AssistViewModelTest {
+@@ -794,18 +796,64 @@ class AssistViewModelTest {
          }
  
          @Test
@@ -117,6 +117,7 @@ index 8cd4a6d..7934a7f 100644
 +                    ),
 +                ),
 +            )
++            pipelineEvents.emit(AssistPipelineEvent(AssistPipelineEventType.STT_START, null))
 +            runCurrent()
 +
 +            samples.emit(shortArrayOf(1)) // The chime itself, heard by the microphone
