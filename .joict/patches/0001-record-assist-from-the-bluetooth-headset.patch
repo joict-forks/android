@@ -1,10 +1,30 @@
-From: fork-keeper
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fork-fixer <fork-fixer@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:30:19 +0000
 Subject: [PATCH] Record Assist from the Bluetooth headset that started it
 
-A headset, helmet intercom or watch that starts Assist (AT+BVRA / VOICE_COMMAND) expects the phone to open its voice link; upstream ignores it and records from the phone microphone, which is in a pocket on the motorcycle. From Nosion/android bt-voice-route (3 commits), rebased on 2026.12.3 with one conflict in AudioUrlPlayer resolved.
+Fork-Patch: 0001-record-assist-from-the-bluetooth-headset.patch
 ---
+ .../android/assist/AssistActivity.kt          |  11 +
+ .../assist/AssistAudioStrategyFactory.kt      |   1 +
+ .../android/assist/AssistViewModel.kt         |  22 +-
+ .../assist/AssistBluetoothVoiceRouteTest.kt   |  38 ++
+ .../android/assist/AssistViewModelTest.kt     |  48 +++
+ .../android/common/assist/AssistAudioFocus.kt |  13 +-
+ .../common/assist/AssistAudioStrategy.kt      |  10 +-
+ .../common/assist/AssistChimeUseCase.kt       |  14 +-
+ .../common/assist/AssistViewModelBase.kt      |   3 +
+ .../android/common/util/AudioUrlPlayer.kt     |   5 +
+ .../common/util/BluetoothVoiceRoute.kt        | 348 ++++++++++++++++++
+ .../android/common/util/VoiceAudioRecorder.kt |  12 +-
+ .../common/util/BluetoothVoiceRouteTest.kt    | 279 ++++++++++++++
+ 13 files changed, 784 insertions(+), 20 deletions(-)
+ create mode 100644 app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistBluetoothVoiceRouteTest.kt
+ create mode 100644 common/src/main/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRoute.kt
+ create mode 100644 common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt
+
 diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
-index 64711dc4671..f1424d2ffdb 100644
+index 64711dc..f1424d2 100644
 --- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
 +++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
 @@ -23,6 +23,7 @@ import io.homeassistant.companion.android.assist.ui.AssistSheet
@@ -44,7 +64,7 @@ index 64711dc4671..f1424d2ffdb 100644
 +    if (action == Intent.ACTION_VOICE_COMMAND) BluetoothVoiceRoute.arm() else BluetoothVoiceRoute.disarm()
 +}
 diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt
-index 92afb916d57..9f4562d912e 100644
+index 92afb91..9f4562d 100644
 --- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt
 +++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAudioStrategyFactory.kt
 @@ -52,6 +52,7 @@ class AssistAudioStrategyFactory @Inject constructor(
@@ -56,7 +76,7 @@ index 92afb916d57..9f4562d912e 100644
      }
  }
 diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
-index fdea880b8ed..c9a32d3a963 100644
+index fdea880..c9a32d3 100644
 --- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
 +++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
 @@ -23,6 +23,7 @@ import io.homeassistant.companion.android.common.assist.AssistViewModelBase
@@ -132,7 +152,7 @@ index fdea880b8ed..c9a32d3a963 100644
          }
 diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistBluetoothVoiceRouteTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistBluetoothVoiceRouteTest.kt
 new file mode 100644
-index 00000000000..e1582a8db5e
+index 0000000..e1582a8
 --- /dev/null
 +++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistBluetoothVoiceRouteTest.kt
 @@ -0,0 +1,38 @@
@@ -175,7 +195,7 @@ index 00000000000..e1582a8db5e
 +    }
 +}
 diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
-index af82b189d91..8cd4a6d0a31 100644
+index af82b18..8cd4a6d 100644
 --- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
 +++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
 @@ -24,6 +24,7 @@ import io.homeassistant.companion.android.common.data.websocket.impl.entities.Ge
@@ -248,7 +268,7 @@ index af82b189d91..8cd4a6d0a31 100644
          fun `Given voice inactive mode and non-placeholder message when less than CLOSE_INACTIVE elapses then shouldFinish is false`() = runTest {
              viewModel = createAndInitialize()
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt
-index a0010fe8865..4709218596a 100644
+index a0010fe..4709218 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioFocus.kt
 @@ -1,9 +1,11 @@
@@ -298,7 +318,7 @@ index a0010fe8865..4709218596a 100644
          AudioManagerCompat.abandonAudioFocusRequest(audioManager, focusRequest!!)
      }
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt
-index a3312433037..17bbc31fcbf 100644
+index a331243..17bbc31 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistAudioStrategy.kt
 @@ -1,5 +1,6 @@
@@ -325,7 +345,7 @@ index a3312433037..17bbc31fcbf 100644
      override val audioData: Flow<ShortArray> = voiceAudioRecorder.audioData
  
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt
-index d4e23f42a8e..7176e5f0ca3 100644
+index d4e23f4..7176e5f 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistChimeUseCase.kt
 @@ -8,6 +8,7 @@ import androidx.annotation.VisibleForTesting
@@ -360,7 +380,7 @@ index d4e23f42a8e..7176e5f0ca3 100644
      )
      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
-index da30895f25d..f8f9838e095 100644
+index da30895..f8f9838 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
 @@ -18,6 +18,7 @@ import io.homeassistant.companion.android.common.data.websocket.impl.entities.As
@@ -381,7 +401,7 @@ index da30895f25d..f8f9838e095 100644
              audioStrategy.audioData.catch {
                  Timber.e(it, "Error collecting audio data")
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt
-index 6efc6adfae2..69d1be918c7 100644
+index 6efc6ad..69d1be9 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/AudioUrlPlayer.kt
 @@ -83,6 +83,8 @@ class AudioUrlPlayer @VisibleForTesting constructor(
@@ -419,7 +439,7 @@ index 6efc6adfae2..69d1be918c7 100644
  
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRoute.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRoute.kt
 new file mode 100644
-index 00000000000..4dbc11523c2
+index 0000000..4dbc115
 --- /dev/null
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRoute.kt
 @@ -0,0 +1,348 @@
@@ -772,7 +792,7 @@ index 00000000000..4dbc11523c2
 +    }
 +}
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt
-index af1de878944..3e147cd35c4 100644
+index af1de87..3e147cd 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/util/VoiceAudioRecorder.kt
 @@ -160,6 +160,8 @@ class VoiceAudioRecorder(
@@ -817,7 +837,7 @@ index af1de878944..3e147cd35c4 100644
          VOICE_AUDIO_FORMAT,
 diff --git a/common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt b/common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt
 new file mode 100644
-index 00000000000..46372d66f60
+index 0000000..46372d6
 --- /dev/null
 +++ b/common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt
 @@ -0,0 +1,279 @@
