@@ -1,0 +1,313 @@
+From: fork-keeper
+Subject: [PATCH] Let Assist finish answering when the screen turns off or another app opens
+
+When the Assist dialog stopped (screen off, or the navigation app a request opened came to the front), upstream finished the activity at once, which cancelled the pipeline run: the server ended it without an answer and nothing was spoken. While a request is still being handled, the dialog now waits until the run has ended and its answer has been spoken (at most 5 minutes), then closes. A continued conversation does not start listening again meanwhile. Idle dialogs still close right away.
+---
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+index f1424d2..a05dca4 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+@@ -29,9 +29,19 @@ import io.homeassistant.companion.android.frontend.navigation.FrontendTarget
+ import io.homeassistant.companion.android.launch.LaunchActivity
+ import io.homeassistant.companion.android.launch.intentLaunchWithNavigateTo
+ import javax.inject.Inject
++import kotlin.time.Duration.Companion.minutes
++import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
++import kotlinx.coroutines.withTimeoutOrNull
++import timber.log.Timber
+ 
+ private const val EXTRA_FROM_SYSTEM_ASSISTANT = "from_system_assistant"
++
++/**
++ * Longest wait for a request to be answered after the dialog stopped. Covers the server's pipeline
++ * timeout plus speaking the answer; past it the dialog closes anyway.
++ */
++private val FINISH_AFTER_RUN_TIMEOUT = 5.minutes
+ private val SYSTEM_ASSISTANT_ACTIONS =
+     listOf(Intent.ACTION_ASSIST, "android.intent.action.VOICE_ASSIST", Intent.ACTION_VOICE_COMMAND)
+ 
+@@ -58,6 +68,9 @@ class AssistActivity : BaseActivity() {
+ 
+     private var contextIsLocked = true
+ 
++    /** Finishes the activity once the request that was running when it stopped has been answered. */
++    private var finishAfterRunJob: Job? = null
++
+     companion object {
+         private const val EXTRA_SERVER = "server"
+         private const val EXTRA_PIPELINE = "pipeline"
+@@ -184,6 +197,13 @@ class AssistActivity : BaseActivity() {
+         viewModel.onPause()
+     }
+ 
++    override fun onStart() {
++        super.onStart()
++        // Shown again before the request finished: keep the dialog open.
++        finishAfterRunJob?.cancel()
++        finishAfterRunJob = null
++    }
++
+     override fun onStop() {
+         super.onStop()
+         // Dismissals that bypass the sheet (Home, app switch, recents, screen lock) only stop the
+@@ -192,7 +212,18 @@ class AssistActivity : BaseActivity() {
+         // Keep the activity while the microphone permission is still being requested, since that
+         // dialog also stops it.
+         if (!isChangingConfigurations && !isFinishing && hasRecordingPermission()) {
+-            finish()
++            if (viewModel.isRunInProgress()) {
++                // The screen turned off or an app the request opened (navigation) came to the front
++                // while Assist was still answering. Finishing now would cancel the request
++                // mid-way, so let it complete and speak its answer first.
++                Timber.d("Assist stopped during a request, finishing once it has been answered")
++                finishAfterRunJob = lifecycleScope.launch {
++                    withTimeoutOrNull(FINISH_AFTER_RUN_TIMEOUT) { viewModel.awaitRunEnd() }
++                    finish()
++                }
++            } else {
++                finish()
++            }
+         }
+     }
+ 
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+index 75ce3be..2e6ef98 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+@@ -149,6 +149,12 @@ class AssistViewModel internal constructor(
+     private var sessionTrigger: AssistTrigger = AssistTrigger.ScreenUi
+     private var inactivityTimerJob: Job? = null
+ 
++    /** The pipeline run of the latest request, active until the server has ended it. */
++    private var pipelineJob: Job? = null
++
++    /** Set while [awaitRunEnd] waits: the dialog is gone, so the run must not start listening again. */
++    private var closingAfterRun = false
++
+     fun onCreate(
+         hasPermission: Boolean,
+         serverId: Int?,
+@@ -504,7 +510,7 @@ class AssistViewModel internal constructor(
+         // Capture and clear wake word phrase - it should only be sent once for the initial command
+         val wakeWord = wakeWordPhrase.also { wakeWordPhrase = null }
+ 
+-        runAssistPipelineInternal(
++        pipelineJob = runAssistPipelineInternal(
+             text = text,
+             pipeline = selectedPipeline,
+             wakeWordPhrase = wakeWord,
+@@ -554,7 +560,11 @@ class AssistViewModel internal constructor(
+                 is AssistEvent.PlaybackFinished,
+                 -> restartInactivityTimer()
+ 
+-                is AssistEvent.ContinueConversation -> onMicrophoneInput(trigger = AssistTrigger.ContinueConversation)
++                is AssistEvent.ContinueConversation -> if (closingAfterRun) {
++                    Timber.d("Assist is closing after this run, not listening again")
++                } else {
++                    onMicrophoneInput(trigger = AssistTrigger.ContinueConversation)
++                }
+                 is AssistEvent.Dismiss -> shouldFinish = true
+             }
+             if (!shouldFinish && pendingWakeWordConfirmation) {
+@@ -589,6 +599,30 @@ class AssistViewModel internal constructor(
+         if (!proactive) requestSilently = false
+     }
+ 
++    /**
++     * Whether a request is still being handled: the server has not ended its run yet (it may still
++     * be transcribing or waiting for the conversation agent), or its answer is still being spoken.
++     */
++    fun isRunInProgress(): Boolean = pipelineJob?.isActive == true || isPlaybackActive
++
++    /**
++     * Suspends until the current request has been answered and the answer has been spoken. Used when
++     * the dialog stops mid-request (screen off, another app such as the navigation app opening), so
++     * the request completes instead of being cut off. While waiting, a continued conversation does
++     * not start listening again, since nobody sees the dialog any more.
++     */
++    suspend fun awaitRunEnd() {
++        closingAfterRun = true
++        try {
++            while (isRunInProgress()) {
++                pipelineJob?.join()
++                awaitPlayback()
++            }
++        } finally {
++            closingAfterRun = false
++        }
++    }
++
+     fun onPause() {
+         requestPermission = null
+         inactivityTimerJob?.cancel()
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+index 1a667e1..fc53789 100644
+--- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+@@ -28,6 +28,7 @@ import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import io.homeassistant.companion.android.common.util.PlaybackState
+ import io.homeassistant.companion.android.testing.unit.MainDispatcherJUnit5Extension
+ import io.mockk.coEvery
++import io.mockk.coVerify
+ import io.mockk.every
+ import io.mockk.mockk
+ import io.mockk.unmockkAll
+@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
+ import kotlinx.coroutines.flow.emptyFlow
+ import kotlinx.coroutines.flow.flow
+ import kotlinx.coroutines.flow.flowOf
++import kotlinx.coroutines.launch
+ import kotlinx.coroutines.test.StandardTestDispatcher
+ import kotlinx.coroutines.test.TestCoroutineScheduler
+ import kotlinx.coroutines.test.advanceTimeBy
+@@ -940,4 +942,110 @@ class AssistViewModelTest {
+             assertEquals(listOf(CHIME, CAPTURE), events)
+         }
+     }
++
++    @Nested
++    inner class FinishAfterRunTest {
++
++        private val pipelineEvents = MutableSharedFlow<AssistPipelineEvent>()
++        private val playbackStates = MutableSharedFlow<PlaybackState>()
++
++        @BeforeEach
++        fun setUpPipeline() {
++            coEvery {
++                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
++            } returns pipelineEvents
++            val connectionStateProvider = mockk<ServerConnectionStateProvider>()
++            coEvery { serverManager.connectionStateProvider(any()) } returns connectionStateProvider
++            every { connectionStateProvider.urlFlow(anyNullable()) } returns flowOf(
++                UrlState.HasUrl(URL("http://test-ha.local")),
++            )
++            every { audioUrlPlayer.playAudio(any(), any(), any()) } returns playbackStates
++        }
++
++        private suspend fun emitAnswer(continueConversation: Boolean = false) {
++            pipelineEvents.emit(AssistPipelineEvent(AssistPipelineEventType.STT_END, null))
++            pipelineEvents.emit(
++                AssistPipelineEvent(
++                    type = AssistPipelineEventType.INTENT_END,
++                    data = AssistPipelineIntentEnd(
++                        intentOutput = ConversationResponse(
++                            response = ConversationSpeechResponse(
++                                speech = ConversationSpeechPlainResponse(plain = mapOf("speech" to "Route started")),
++                            ),
++                            conversationId = "test-conv",
++                            continueConversation = continueConversation,
++                        ),
++                    ),
++                ),
++            )
++            pipelineEvents.emit(
++                AssistPipelineEvent(
++                    type = AssistPipelineEventType.TTS_END,
++                    data = AssistPipelineTtsEnd(
++                        ttsOutput = TtsOutputResponse(mimeType = "audio/mpeg", url = "/api/tts_proxy/test.mp3"),
++                    ),
++                ),
++            )
++        }
++
++        @Test
++        fun `Given no request when checking then no run is in progress`() = runTest {
++            viewModel = createAndInitialize(hasPermission = false)
++            runCurrent()
++
++            assertFalse(viewModel.isRunInProgress())
++        }
++
++        @Test
++        fun `Given a request waiting for its answer when the dialog stops then the wait ends only after the run ended and the answer was spoken`() = runTest {
++            viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true)
++            runCurrent()
++            // The rider stopped talking; the conversation agent is still thinking.
++            viewModel.onPause()
++            runCurrent()
++            assertTrue(viewModel.isRunInProgress())
++
++            val waiting = backgroundScope.launch { viewModel.awaitRunEnd() }
++            runCurrent()
++            assertTrue(waiting.isActive)
++
++            emitAnswer()
++            pipelineEvents.emit(AssistPipelineEvent(AssistPipelineEventType.RUN_END, null))
++            runCurrent()
++            // The run ended on the server, but the answer is still being spoken.
++            assertTrue(waiting.isActive)
++            assertTrue(viewModel.isRunInProgress())
++
++            playbackStates.emit(PlaybackState.PLAYING)
++            playbackStates.emit(PlaybackState.STOP_PLAYING)
++            runCurrent()
++
++            assertTrue(waiting.isCompleted)
++            assertFalse(viewModel.isRunInProgress())
++        }
++
++        @Test
++        fun `Given the dialog stopped mid-request when the answer asks to continue the conversation then do not listen again`() = runTest {
++            viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true)
++            runCurrent()
++            viewModel.onPause()
++            runCurrent()
++
++            val waiting = backgroundScope.launch { viewModel.awaitRunEnd() }
++            runCurrent()
++
++            emitAnswer(continueConversation = true)
++            pipelineEvents.emit(AssistPipelineEvent(AssistPipelineEventType.RUN_END, null))
++            runCurrent()
++            playbackStates.emit(PlaybackState.PLAYING)
++            playbackStates.emit(PlaybackState.STOP_PLAYING)
++            runCurrent()
++
++            assertTrue(waiting.isCompleted)
++            coVerify(exactly = 1) {
++                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
++            }
++            assertFalse(viewModel.inputMode == AssistViewModelBase.AssistInputMode.VOICE_ACTIVE)
++        }
++    }
+ }
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+index 03e4ff8..44b708d 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+@@ -158,15 +158,16 @@ abstract class AssistViewModelBase(
+      * STT is supported _before_ calling this function)
+      * @param pipeline information about the pipeline, or `null` to use the server's default
+      * @param onEvent callback for events that should be use to update the UI
++     * @return the job collecting the run, active until the run has ended
+      */
+     protected fun runAssistPipelineInternal(
+         text: String?,
+         pipeline: AssistPipelineResponse?,
+         wakeWordPhrase: String? = null,
+         onEvent: (AssistEvent) -> Unit,
+-    ) {
++    ): Job {
+         val isVoice = text == null
+-        viewModelScope.launch {
++        return viewModelScope.launch {
+             val flow = try {
+                 if (isVoice) {
+                     serverManager.webSocketRepository(selectedServerId).runAssistPipelineForVoice(
+@@ -520,6 +521,15 @@ abstract class AssistViewModelBase(
+         currentPlayAudioJob?.cancel()
+     }
+ 
++    /** Whether an answer is still being spoken, or about to be. */
++    protected val isPlaybackActive: Boolean
++        get() = currentPlayAudioJob?.isActive == true
++
++    /** Suspends until the answer being spoken, if any, has been played to the end. */
++    protected suspend fun awaitPlayback() {
++        currentPlayAudioJob?.join()
++    }
++
+     /**
+      * Checks if the conversation should continue and notifies the UI if so.
+      * This is called after audio playback finishes to let the player complete before
