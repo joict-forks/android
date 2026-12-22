@@ -1,0 +1,104 @@
+From: fork-keeper
+Subject: [PATCH] Start Assist when the screen is off
+
+A headset button press with the screen off opened Assist and closed it again within 100 ms. The activity only asked to turn the screen on when the keyguard was locked, so with Extend Unlock keeping the phone unlocked it was stopped at once, and stopping an idle dialog finishes it. The activity now declares turnScreenOn, which applies whether or not the phone is locked.
+
+Two related faults of the wait added in 0004: a new request that arrived during the wait stopped the previous answer, which ended the wait and finished the activity; and a streamed answer never counted as finished, because the player's flow stays open, so the wait always ran until something else ended it.
+---
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 3e5bf46..c55c3a3 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -577,6 +577,7 @@
+             android:taskAffinity="io.homeassistant.companion.android.assist"
+             android:autoRemoveFromRecents="true"
+             android:showWhenLocked="true"
++            android:turnScreenOn="true"
+             android:theme="@style/Theme.HomeAssistant.TranslucentOverlay">
+             <intent-filter>
+                 <action android:name="android.intent.action.ASSIST" />
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+index a05dca4..62ace7b 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+@@ -238,6 +238,10 @@ class AssistActivity : BaseActivity() {
+     override fun onNewIntent(intent: Intent) {
+         super.onNewIntent(intent)
+         this.intent = intent
++        // A new request while the dialog waits to close after the previous one: it stops the previous
++        // answer, which would end the wait and finish the activity before this request starts.
++        finishAfterRunJob?.cancel()
++        finishAfterRunJob = null
+         intent.updateBluetoothVoiceRoute()
+ 
+         val isLocked = getSystemService<KeyguardManager>()?.isKeyguardLocked ?: false
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+index fc53789..f6940c2 100644
+--- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+@@ -1024,6 +1024,39 @@ class AssistViewModelTest {
+             assertFalse(viewModel.isRunInProgress())
+         }
+ 
++        @Test
++        fun `Given a streamed answer when it has been spoken then no run is in progress`() = runTest {
++            viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true)
++            runCurrent()
++            pipelineEvents.emit(
++                AssistPipelineEvent(
++                    type = AssistPipelineEventType.RUN_START,
++                    data = AssistPipelineRunStart(
++                        pipeline = "test-pipeline",
++                        language = "en",
++                        runnerData = mapOf("stt_binary_handler_id" to 1),
++                        ttsOutput = StreamTtsOutputResponse(
++                            mimeType = "audio/mpeg",
++                            url = "/api/tts_proxy/stream.mp3",
++                            streamResponse = true,
++                        ),
++                    ),
++                ),
++            )
++            runCurrent()
++            viewModel.onPause()
++            pipelineEvents.emit(AssistPipelineEvent(AssistPipelineEventType.RUN_END, null))
++            playbackStates.emit(PlaybackState.PLAYING)
++            runCurrent()
++            assertTrue(viewModel.isRunInProgress())
++
++            // The player keeps its flow open after the answer has ended.
++            playbackStates.emit(PlaybackState.STOP_PLAYING)
++            runCurrent()
++
++            assertFalse(viewModel.isRunInProgress())
++        }
++
+         @Test
+         fun `Given the dialog stopped mid-request when the answer asks to continue the conversation then do not listen again`() = runTest {
+             viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true)
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+index 44b708d..454eace 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.catch
+ import kotlinx.coroutines.flow.emptyFlow
+ import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.flow.flatMapLatest
++import kotlinx.coroutines.flow.transformWhile
+ import kotlinx.coroutines.launch
+ import timber.log.Timber
+ 
+@@ -255,7 +256,12 @@ abstract class AssistViewModelBase(
+                 stopPlayback()
+                 currentPlayAudioJob = viewModelScope.launch {
+                     try {
+-                        playAudio(audioPath, pipelineTimeout).collect { state ->
++                        // The player's flow stays open after the answer has been spoken, so stop
++                        // collecting then: this job tells whether an answer is still being spoken.
++                        playAudio(audioPath, pipelineTimeout).transformWhile { state ->
++                            emit(state)
++                            state != PlaybackState.STOP_PLAYING
++                        }.collect { state ->
+                             when (state) {
+                                 PlaybackState.PLAYING -> isPlayingAudio = true
+                                 PlaybackState.STOP_PLAYING -> {

@@ -18,3 +18,5 @@ patches:
   - file: 0005-open-assist-from-the-background.patch
     why: Long-pressing the power button did nothing unless the app had been on screen a few seconds before, because the voice session opened Assist with Context.startActivity, which Android blocks as a background activity launch. It now uses VoiceInteractionSession.startAssistantActivity, the API meant for this. Taken from upstream PR #8090; drop it once that is released.
     upstream: https://github.com/home-assistant/android/pull/8090
+  - file: 0006-start-assist-with-the-screen-off.patch
+    why: Pressing the helmet button with the phone's screen off did nothing while Extend Unlock kept the phone unlocked - Assist opened, was stopped at once because the screen stayed off, and closed itself. It now turns the screen on. Also fixes the wait of patch 0004, which closed the dialog when a new request arrived during it, and never saw a streamed answer end.
