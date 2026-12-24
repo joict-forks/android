@@ -16,4 +16,7 @@ fi
 if [ -f common/src/test/kotlin/io/homeassistant/companion/android/common/util/BluetoothVoiceRouteTest.kt ]; then
   tasks=(:common:testDebugUnitTest --tests '*BluetoothVoiceRoute*' --tests '*AssistViewModelBaseTest*' "${tasks[@]}")
 fi
+if [ -f app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistAttachmentReaderTest.kt ]; then
+  tasks+=(--tests '*AssistAttachmentReaderTest*' --tests '*AssistSheetTest*')
+fi
 ./gradlew --no-daemon "${tasks[@]}"

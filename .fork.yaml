@@ -7,7 +7,7 @@ consumers:
     what: app-full-release APK from the release assets
 patches:
   - file: 0001-record-assist-from-the-bluetooth-headset.patch
-    why: A headset, helmet intercom or watch that starts Assist (AT+BVRA / VOICE_COMMAND) expects the phone to open its voice link; upstream ignores it and records from the phone microphone, which is in a pocket on the motorcycle. From Nosion/android bt-voice-route (3 commits), rebased on 2026.12.3 with one conflict in AudioUrlPlayer resolved.
+    why: A headset, helmet intercom or watch that starts Assist (AT+BVRA / VOICE_COMMAND) expects the phone to open its voice link; upstream ignores it and records from the phone microphone, which is in a pocket on the motorcycle. From Nosion/android bt-voice-route (3 commits), rebased onto upstream's current audio code (WakeWordAssistAudioStrategy).
     upstream: https://github.com/home-assistant/android/issues/6433
   - file: 0002-show-assist-on-the-android-auto-screen.patch
     why: While the phone is connected to Android Auto, Assist shows what it heard (the speech-to-text transcript) and then its answer as a car notification, so a misheard command from the motorcycle helmet is visible on the car screen. Uses the CarAppExtender route that car_ui push notifications already take; nothing is posted without a car connection.
@@ -20,3 +20,5 @@ patches:
     upstream: https://github.com/home-assistant/android/pull/8090
   - file: 0006-start-assist-with-the-screen-off.patch
     why: Pressing the helmet button with the phone's screen off did nothing while Extend Unlock kept the phone unlocked - Assist opened, was stopped at once because the screen stayed off, and closed itself. It now turns the screen on. Also fixes the wait of patch 0004, which closed the dialog when a new request arrived during it, and never saw a streamed answer end.
+  - file: 0007-send-pictures-and-files-to-assist.patch
+    why: Assist in the app only took speech and text, so a question about a photo or a document needed another assistant. The dialog now has a + button for pictures (camera or gallery), PDFs and text files. It needs our assist_attachments component on the server (automation repository, argocd/home-assistant/assist-attachments-component.yaml); without it the button is hidden and nothing changes.
