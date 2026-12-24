@@ -1,0 +1,1832 @@
+From: fork-keeper
+Subject: [PATCH] Send pictures and files to Assist
+
+The Assist dialog only took speech and text. When the server runs the assist_attachments component, a + button next to the text field adds pictures (camera or gallery), PDFs and text files to the next message. They are uploaded through /api/file_upload and sent with the websocket command assist_attachments/run, which answers with the same events as assist_pipeline/run. Servers without the component do not show the button.
+
+Pictures are sent as JPEG of at most 2048 pixels with the right side up, so they upload within seconds on a mobile connection and formats the server refuses, such as HEIC, work. The dialog stays open behind the camera and the pickers, comes back in text mode when Android stopped the app meanwhile, and asks to unlock the phone first when it is shown over the lock screen.
+---
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+index 19915d1..6566b9a 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
+@@ -2,36 +2,49 @@ package io.homeassistant.companion.android.assist
+ 
+ import android.Manifest
+ import android.app.KeyguardManager
++import android.content.ActivityNotFoundException
+ import android.content.Context
+ import android.content.Intent
+ import android.content.pm.PackageManager
++import android.net.Uri
+ import android.os.Build
+ import android.os.Bundle
+ import android.view.WindowManager
+ import androidx.activity.compose.setContent
++import androidx.activity.result.PickVisualMediaRequest
+ import androidx.activity.result.contract.ActivityResultContracts
++import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+ import androidx.activity.viewModels
+ import androidx.compose.material3.ExperimentalMaterial3Api
+ import androidx.core.content.ContextCompat
+ import androidx.core.content.getSystemService
++import androidx.core.os.BundleCompat
+ import androidx.lifecycle.lifecycleScope
+ import dagger.hilt.android.AndroidEntryPoint
+ import io.homeassistant.companion.android.BaseActivity
++import io.homeassistant.companion.android.assist.ui.AssistAttachmentInput
++import io.homeassistant.companion.android.assist.ui.AssistAttachmentSource
+ import io.homeassistant.companion.android.assist.ui.AssistSheet
++import io.homeassistant.companion.android.common.R as commonR
+ import io.homeassistant.companion.android.common.assist.AssistViewModelBase
+ import io.homeassistant.companion.android.common.compose.theme.HATheme
+ import io.homeassistant.companion.android.common.data.servers.ServerManager
+ import io.homeassistant.companion.android.common.util.BluetoothVoiceRoute
+ import io.homeassistant.companion.android.common.util.SdkVersion
++import io.homeassistant.companion.android.frontend.filechooser.CameraCaptureRepository
++import io.homeassistant.companion.android.frontend.filechooser.CaptureKind
+ import io.homeassistant.companion.android.frontend.navigation.FrontendTarget
+ import io.homeassistant.companion.android.launch.LaunchActivity
+ import io.homeassistant.companion.android.launch.intentLaunchWithNavigateTo
++import java.io.IOException
++import javax.inject.Inject
+ import kotlin.time.Duration.Companion.minutes
+ import kotlinx.coroutines.Job
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withTimeoutOrNull
+ import timber.log.Timber
+ 
++private const val STATE_CAPTURE_URI = "capture_uri"
+ private const val EXTRA_SERVER = "server"
+ private const val EXTRA_PIPELINE = "pipeline"
+ private const val EXTRA_START_LISTENING = "start_listening"
+@@ -50,6 +63,9 @@ private val SYSTEM_ASSISTANT_ACTIONS =
+ @AndroidEntryPoint
+ class AssistActivity : BaseActivity() {
+ 
++    @Inject
++    internal lateinit var cameraCaptureRepository: CameraCaptureRepository
++
+     private val viewModel: AssistViewModel by viewModels()
+ 
+     private var contextIsLocked = true
+@@ -57,6 +73,9 @@ class AssistActivity : BaseActivity() {
+     /** Finishes the activity once the request that was running when it stopped has been answered. */
+     private var finishAfterRunJob: Job? = null
+ 
++    /** File the camera app writes the picture to while it is open. */
++    private var captureUri: Uri? = null
++
+     companion object {
+         fun newInstance(
+             context: Context,
+@@ -82,13 +101,40 @@ class AssistActivity : BaseActivity() {
+         ActivityResultContracts.RequestPermission(),
+     ) { viewModel.onPermissionResult(it) }
+ 
++    private val requestCameraPermission = registerForActivityResult(
++        ActivityResultContracts.RequestPermission(),
++    ) { granted ->
++        if (granted) {
++            takePicture()
++        } else {
++            viewModel.onPickAttachmentFailed(getString(commonR.string.assist_attachment_camera_permission))
++        }
++    }
++
++    private val takePicture = registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
++        viewModel.onAttachmentsPicked(listOfNotNull(captureUri.takeIf { saved }))
++        captureUri = null
++    }
++
++    private val pickPhotos = registerForActivityResult(
++        ActivityResultContracts.PickMultipleVisualMedia(MAX_ATTACHMENTS),
++    ) { viewModel.onAttachmentsPicked(it) }
++
++    private val pickFiles = registerForActivityResult(
++        ActivityResultContracts.OpenMultipleDocuments(),
++    ) { viewModel.onAttachmentsPicked(it) }
++
+     @OptIn(ExperimentalMaterial3Api::class)
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+         updateShowWhenLocked()
+ 
+-        if (savedInstanceState == null) {
+-            intent.updateBluetoothVoiceRoute()
++        captureUri = savedInstanceState?.let { BundleCompat.getParcelable(it, STATE_CAPTURE_URI, Uri::class.java) }
++        // The app may be stopped to make room for the camera: the dialog then comes back with a new,
++        // empty view model.
++        val isRestoredEmpty = savedInstanceState != null && !viewModel.isStarted
++        if (savedInstanceState == null || isRestoredEmpty) {
++            if (!isRestoredEmpty) intent.updateBluetoothVoiceRoute()
+             lifecycleScope.launch {
+                 if (!viewModel.isRegistered()) {
+                     startActivity(Intent(this@AssistActivity, LaunchActivity::class.java))
+@@ -96,7 +142,7 @@ class AssistActivity : BaseActivity() {
+                 }
+             }
+ 
+-            viewModel.initializeFromIntent()
++            viewModel.initializeFromIntent(isRestoredEmpty)
+         }
+ 
+         val fromFrontend = intent.getBooleanExtra(EXTRA_FROM_FRONTEND, false)
+@@ -139,11 +185,82 @@ class AssistActivity : BaseActivity() {
+                     onTextInput = viewModel::onTextInput,
+                     onMicrophoneInput = { viewModel.onMicrophoneInput(AssistTrigger.ScreenUi) },
+                     onHide = { finish() },
++                    attachmentInput = if (viewModel.supportsAttachments) {
++                        AssistAttachmentInput(
++                            drafts = viewModel.attachments,
++                            isLoading = viewModel.isLoadingAttachment,
++                            hasCamera = cameraCaptureRepository.hasCamera,
++                            onAdd = ::addAttachment,
++                            onRemove = viewModel::onRemoveAttachment,
++                        )
++                    } else {
++                        null
++                    },
+                 )
+             }
+         }
+     }
+ 
++    override fun onSaveInstanceState(outState: Bundle) {
++        super.onSaveInstanceState(outState)
++        outState.putParcelable(STATE_CAPTURE_URI, captureUri)
++    }
++
++    private fun addAttachment(source: AssistAttachmentSource) {
++        viewModel.onPickAttachment()
++        val keyguardManager = getSystemService<KeyguardManager>()
++        if (keyguardManager?.isKeyguardLocked == true && SdkVersion.isAtLeast(Build.VERSION_CODES.O)) {
++            // Shown over the lock screen: the camera and the pickers only open on an unlocked phone
++            keyguardManager.requestDismissKeyguard(
++                this,
++                object : KeyguardManager.KeyguardDismissCallback() {
++                    override fun onDismissSucceeded() {
++                        updateShowWhenLocked(false)
++                        openAttachmentSource(source)
++                    }
++
++                    override fun onDismissCancelled() = viewModel.onAttachmentsPicked(emptyList())
++
++                    override fun onDismissError() = viewModel.onAttachmentsPicked(emptyList())
++                },
++            )
++        } else {
++            openAttachmentSource(source)
++        }
++    }
++
++    private fun openAttachmentSource(source: AssistAttachmentSource) = launchPicker {
++        when (source) {
++            // The app declares the camera permission, so the camera app can only be opened once granted
++            AssistAttachmentSource.CAMERA -> requestCameraPermission.launch(Manifest.permission.CAMERA)
++            AssistAttachmentSource.PHOTOS -> pickPhotos.launch(PickVisualMediaRequest(ImageOnly))
++            AssistAttachmentSource.FILE -> pickFiles.launch(arrayOf("*/*"))
++        }
++    }
++
++    private fun takePicture() {
++        lifecycleScope.launch {
++            try {
++                cameraCaptureRepository.deleteStale()
++                val uri = cameraCaptureRepository.createFile(CaptureKind.Photo)
++                captureUri = uri
++                launchPicker { takePicture.launch(uri) }
++            } catch (e: IOException) {
++                Timber.e(e, "Failed to create a file for the picture")
++                viewModel.onPickAttachmentFailed(getString(commonR.string.assist_error))
++            }
++        }
++    }
++
++    private fun launchPicker(launch: () -> Unit) {
++        try {
++            launch()
++        } catch (e: ActivityNotFoundException) {
++            Timber.e(e, "No app to pick an attachment with")
++            viewModel.onPickAttachmentFailed(getString(commonR.string.assist_attachment_no_app))
++        }
++    }
++
+     override fun onResume() {
+         super.onResume()
+         viewModel.setPermissionInfo(hasRecordingPermission()) {
+@@ -169,8 +286,13 @@ class AssistActivity : BaseActivity() {
+         // activity: without finishing it, its own wake word listener and pipeline keep running
+         // invisibly, swallow the next wake word, and the background listener is never resumed.
+         // Keep the activity while the microphone permission is still being requested, since that
+-        // dialog also stops it.
+-        if (!isChangingConfigurations && !isFinishing && hasRecordingPermission()) {
++        // dialog also stops it. The same goes for the camera and the pickers for attachments.
++        if (
++            !isChangingConfigurations &&
++            !isFinishing &&
++            hasRecordingPermission() &&
++            !viewModel.isPickingAttachment
++        ) {
+             if (viewModel.isRunInProgress()) {
+                 // The screen turned off or an app the request opened (navigation) came to the front
+                 // while Assist was still answering. Finishing now would cancel the request
+@@ -228,13 +350,17 @@ class AssistActivity : BaseActivity() {
+         }
+     }
+ 
+-    /** Sets up the session of a new ViewModel from the intent that launched Assist. */
+-    private fun AssistViewModel.initializeFromIntent() {
++    /**
++     * Sets up the session of a new ViewModel from the intent that launched Assist.
++     *
++     * @param isRestoredEmpty whether the dialog came back without its ViewModel, so it must not listen
++     */
++    private fun AssistViewModel.initializeFromIntent(isRestoredEmpty: Boolean) {
+         initialize(
+             hasPermission = hasRecordingPermission(),
+             serverId = intent.serverId(),
+             pipelineId = intent.pipelineId(),
+-            startListening = intent.startListening(),
++            startListening = if (isRestoredEmpty) false else intent.startListening(),
+             launchTrigger = intent.launchTrigger(),
+         )
+     }
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAttachmentReader.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAttachmentReader.kt
+new file mode 100644
+index 0000000..4851a30
+--- /dev/null
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistAttachmentReader.kt
+@@ -0,0 +1,184 @@
++package io.homeassistant.companion.android.assist
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.Canvas
++import android.graphics.Color
++import android.net.Uri
++import android.provider.OpenableColumns
++import androidx.annotation.VisibleForTesting
++import androidx.compose.ui.graphics.asImageBitmap
++import androidx.core.graphics.createBitmap
++import androidx.core.graphics.scale
++import coil3.imageLoader
++import coil3.request.CachePolicy
++import coil3.request.ImageRequest
++import coil3.request.SuccessResult
++import coil3.request.allowHardware
++import coil3.toBitmap
++import dagger.hilt.android.qualifiers.ApplicationContext
++import io.homeassistant.companion.android.assist.ui.AssistAttachment
++import io.homeassistant.companion.android.common.data.integration.AssistFile
++import java.io.ByteArrayOutputStream
++import java.io.IOException
++import java.io.InputStream
++import java.nio.ByteBuffer
++import java.nio.charset.CharacterCodingException
++import javax.inject.Inject
++import kotlin.math.max
++import kotlin.math.roundToInt
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineDispatcher
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.withContext
++import timber.log.Timber
++
++/** Largest file the server accepts. */
++@VisibleForTesting
++internal const val MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
++
++/** Longest side of a sent picture: enough to read text on it, small enough for a mobile connection. */
++private const val MAX_IMAGE_SIZE = 2048
++private const val IMAGE_QUALITY = 85
++private const val THUMBNAIL_SIZE = 512
++
++private const val MIME_TYPE_JPEG = "image/jpeg"
++private const val MIME_TYPE_PDF = "application/pdf"
++private const val MIME_TYPE_TEXT = "text/plain"
++private val PDF_SIGNATURE = "%PDF-".encodeToByteArray()
++
++/** A file that is ready to be sent, and how to show it in the conversation. */
++class AssistAttachmentDraft(val file: AssistFile, val preview: AssistAttachment)
++
++sealed interface AssistAttachmentResult {
++    data class Ready(val draft: AssistAttachmentDraft) : AssistAttachmentResult
++    data class TooLarge(val name: String) : AssistAttachmentResult
++
++    /** Neither a picture, a PDF nor text. */
++    data class Unsupported(val name: String) : AssistAttachmentResult
++    data class Failed(val name: String) : AssistAttachmentResult
++}
++
++/**
++ * Reads the pictures and files a user picked into what the server accepts: pictures become a JPEG
++ * of a reasonable size with the right side up, PDFs and text files are sent as they are.
++ */
++class AssistAttachmentReader @VisibleForTesting constructor(
++    private val context: Context,
++    private val backgroundDispatcher: CoroutineDispatcher,
++) {
++    @Inject
++    constructor(@ApplicationContext context: Context) : this(context, Dispatchers.IO)
++
++    suspend fun read(uri: Uri): AssistAttachmentResult = withContext(backgroundDispatcher) {
++        var name = uri.lastPathSegment?.substringAfterLast('/').orEmpty()
++        try {
++            queryName(uri)?.let { name = it }
++            if (context.contentResolver.getType(uri)?.startsWith("image/") == true) {
++                readImage(uri, name)
++            } else {
++                readFile(uri, name)
++            }
++        } catch (e: CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            // A document provider can throw anything
++            Timber.e(e, "Failed to read attachment")
++            AssistAttachmentResult.Failed(name)
++        }
++    }
++
++    private fun queryName(uri: Uri): String? =
++        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
++            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
++        }?.takeIf { it.isNotBlank() }
++
++    private suspend fun readImage(uri: Uri, name: String): AssistAttachmentResult {
++        // Coil applies the EXIF rotation and only loads as many pixels as needed
++        val request = ImageRequest.Builder(context)
++            .data(uri)
++            .size(MAX_IMAGE_SIZE)
++            .allowHardware(false)
++            .memoryCachePolicy(CachePolicy.DISABLED)
++            .build()
++        val bitmap = (context.imageLoader.execute(request) as? SuccessResult)?.image?.toBitmap()
++            ?: return AssistAttachmentResult.Failed(name)
++        val picture = bitmap.fitWithin(MAX_IMAGE_SIZE).onWhite()
++        val content = ByteArrayOutputStream().use { output ->
++            if (!picture.compress(Bitmap.CompressFormat.JPEG, IMAGE_QUALITY, output)) {
++                return AssistAttachmentResult.Failed(name)
++            }
++            output.toByteArray()
++        }
++        return ready(
++            name = "${name.substringBeforeLast('.').ifBlank { "picture" }}.jpg",
++            mimeType = MIME_TYPE_JPEG,
++            content = content,
++            thumbnail = picture.fitWithin(THUMBNAIL_SIZE),
++        )
++    }
++
++    private fun readFile(uri: Uri, name: String): AssistAttachmentResult {
++        val content = context.contentResolver.openInputStream(uri)?.use { it.readAtMost(MAX_ATTACHMENT_BYTES + 1) }
++            ?: throw IOException("No content for the attachment")
++        // Checked by content: providers often report a generic type for text files
++        val mimeType = when {
++            content.size > MAX_ATTACHMENT_BYTES -> return AssistAttachmentResult.TooLarge(name)
++            content.startsWith(PDF_SIGNATURE) -> MIME_TYPE_PDF
++            content.isText() -> MIME_TYPE_TEXT
++            else -> return AssistAttachmentResult.Unsupported(name)
++        }
++        return ready(name, mimeType, content)
++    }
++
++    private fun ready(name: String, mimeType: String, content: ByteArray, thumbnail: Bitmap? = null) =
++        AssistAttachmentResult.Ready(
++            AssistAttachmentDraft(
++                file = AssistFile(name = name, mimeType = mimeType, content = content),
++                preview = AssistAttachment(name = name, thumbnail = thumbnail?.asImageBitmap()),
++            ),
++        )
++}
++
++private fun Bitmap.fitWithin(size: Int): Bitmap {
++    val longestSide = max(width, height)
++    if (longestSide <= size) return this
++    val factor = size.toFloat() / longestSide
++    return scale((width * factor).roundToInt().coerceAtLeast(1), (height * factor).roundToInt().coerceAtLeast(1))
++}
++
++/** JPEG has no transparency and would turn it black. */
++private fun Bitmap.onWhite(): Bitmap {
++    if (!hasAlpha()) return this
++    val source = this
++    return createBitmap(width, height).also { result ->
++        Canvas(result).apply {
++            drawColor(Color.WHITE)
++            drawBitmap(source, 0f, 0f, null)
++        }
++    }
++}
++
++private fun InputStream.readAtMost(limit: Int): ByteArray {
++    val output = ByteArrayOutputStream()
++    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
++    while (output.size() < limit) {
++        val count = read(buffer, 0, minOf(buffer.size, limit - output.size()))
++        if (count < 0) break
++        output.write(buffer, 0, count)
++    }
++    return output.toByteArray()
++}
++
++private fun ByteArray.startsWith(prefix: ByteArray): Boolean =
++    size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
++
++private fun ByteArray.isText(): Boolean {
++    if (isEmpty() || any { it == 0.toByte() }) return false
++    return try {
++        Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(this))
++        true
++    } catch (_: CharacterCodingException) {
++        false
++    }
++}
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+index 10c638a..f79aa20 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
+@@ -2,15 +2,18 @@ package io.homeassistant.companion.android.assist
+ 
+ import android.app.Application
+ import android.content.Intent
++import android.net.Uri
+ import androidx.annotation.VisibleForTesting
+ import androidx.compose.runtime.derivedStateOf
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableIntStateOf
+ import androidx.compose.runtime.mutableStateListOf
+ import androidx.compose.runtime.mutableStateOf
+ import androidx.compose.runtime.setValue
+ import androidx.lifecycle.viewModelScope
+ import dagger.hilt.android.lifecycle.HiltViewModel
+ import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
++import io.homeassistant.companion.android.assist.ui.AssistAttachment
+ import io.homeassistant.companion.android.assist.ui.AssistMessage
+ import io.homeassistant.companion.android.assist.ui.AssistUiPipeline
+ import io.homeassistant.companion.android.common.R as commonR
+@@ -38,6 +41,9 @@ internal val CLOSE_INACTIVE = 30.seconds
+ /** Shorter close delay after a session a Bluetooth headset or watch started: the phone is not in hand. */
+ internal val CLOSE_INACTIVE_HEADSET = 5.seconds
+ 
++/** Most files the server accepts with one message. */
++internal const val MAX_ATTACHMENTS = 5
++
+ /**
+  * What started the Assist interaction.
+  */
+@@ -66,6 +72,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
+     audioUrlPlayer: AudioUrlPlayer,
+     private val chimeUseCase: AssistChimeUseCase,
+     private val wakeWordListeningUseCase: WakeWordListeningUseCase,
++    private val attachmentReader: AssistAttachmentReader,
+     application: Application,
+     audioDispatcher: CoroutineDispatcher,
+ ) : AssistViewModelBase(serverManager, initialAudioStrategy, audioUrlPlayer, application, audioDispatcher) {
+@@ -77,6 +84,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
+         audioUrlPlayer: AudioUrlPlayer,
+         chimeUseCase: AssistChimeUseCase,
+         wakeWordListeningUseCase: WakeWordListeningUseCase,
++        attachmentReader: AssistAttachmentReader,
+         application: Application,
+     ) : this(
+         serverManager,
+@@ -84,6 +92,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
+         audioUrlPlayer,
+         chimeUseCase,
+         wakeWordListeningUseCase,
++        attachmentReader,
+         application,
+         Dispatchers.Default,
+     )
+@@ -139,6 +148,28 @@ class AssistViewModel @VisibleForTesting internal constructor(
+     var userCanManagePipelines by mutableStateOf(false)
+         private set
+ 
++    /** Whether the server can answer messages with pictures and files. */
++    var supportsAttachments by mutableStateOf(false)
++        private set
++
++    private val drafts = mutableStateListOf<AssistAttachmentDraft>()
++
++    /** Pictures and files that will be sent with the next message. */
++    val attachments: List<AssistAttachment> by derivedStateOf { drafts.map { it.preview } }
++
++    private var attachmentsLoading by mutableIntStateOf(0)
++
++    /** Whether a picked file is still being read. */
++    val isLoadingAttachment: Boolean
++        get() = attachmentsLoading > 0
++
++    /**
++     * Whether the camera or a picker is open in front of the dialog, so the dialog must stay open
++     * although it is not visible.
++     */
++    var isPickingAttachment = false
++        private set
++
+     var shouldFinish by mutableStateOf(false)
+         private set
+ 
+@@ -156,6 +187,10 @@ class AssistViewModel @VisibleForTesting internal constructor(
+     /** Set while [awaitRunEnd] waits: the dialog is gone, so the run must not start listening again. */
+     private var closingAfterRun = false
+ 
++    /** Whether [initialize] was called on this view model. */
++    var isStarted = false
++        private set
++
+     /**
+      * Sets up the session from what launched Assist: its server, pipeline and input.
+      *
+@@ -170,6 +205,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
+         startListening: Boolean?,
+         launchTrigger: AssistTrigger,
+     ) {
++        isStarted = true
+         this.hasPermission = hasPermission
+         wakeWordPhrase = (launchTrigger as? AssistTrigger.WakeWord)?.phrase
+         sessionTrigger = launchTrigger
+@@ -263,6 +299,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
+             if (!lockedMatches && inputMode != AssistInputMode.BLOCKED) {
+                 _conversation.clear()
+                 _conversation.add(startMessage)
++                drafts.clear()
+             }
+             if (inputMode == AssistInputMode.VOICE_ACTIVE || inputMode == AssistInputMode.VOICE_INACTIVE) {
+                 sessionTrigger = launchTrigger
+@@ -330,7 +367,9 @@ class AssistViewModel @VisibleForTesting internal constructor(
+             ) {
+                 false
+             } else {
+-                serverManager.webSocketRepository(selectedServerId).getConfig()?.components?.contains("assist_pipeline")
++                val components = serverManager.webSocketRepository(selectedServerId).getConfig()?.components
++                supportsAttachments = components?.contains("assist_attachments") == true
++                components?.contains("assist_pipeline")
+             }
+         } catch (e: IllegalStateException) {
+             Timber.e(e, "Failed to check support")
+@@ -458,7 +497,63 @@ class AssistViewModel @VisibleForTesting internal constructor(
+         restartInactivityTimer()
+     }
+ 
+-    fun onTextInput(input: String) = runAssistPipeline(input)
++    /** Sends [input] together with the added [attachments]; it may be empty when there are any. */
++    fun onTextInput(input: String) {
++        val attachments = drafts.toList()
++        drafts.clear()
++        runAssistPipeline(input, attachments)
++    }
++
++    /** The camera or a picker is about to open. Continues in text mode, so nothing listens meanwhile. */
++    fun onPickAttachment() {
++        isPickingAttachment = true
++        if (inputMode == AssistInputMode.VOICE_ACTIVE || inputMode == AssistInputMode.VOICE_INACTIVE) {
++            onChangeInput()
++        }
++    }
++
++    /** The camera or picker closed, with [uris] empty when the user cancelled. */
++    fun onAttachmentsPicked(uris: List<Uri>) {
++        isPickingAttachment = false
++        if (uris.isEmpty()) return
++        val room = (MAX_ATTACHMENTS - drafts.size - attachmentsLoading).coerceAtLeast(0)
++        if (uris.size > room) {
++            showAttachmentError(app.getString(commonR.string.assist_attachment_too_many, MAX_ATTACHMENTS))
++        }
++        val accepted = uris.take(room)
++        attachmentsLoading += accepted.size
++        viewModelScope.launch {
++            accepted.forEach { uri ->
++                val result = attachmentReader.read(uri)
++                attachmentsLoading--
++                when (result) {
++                    is AssistAttachmentResult.Ready -> drafts.add(result.draft)
++                    is AssistAttachmentResult.TooLarge ->
++                        showAttachmentError(app.getString(commonR.string.assist_attachment_too_large, result.name))
++                    is AssistAttachmentResult.Unsupported ->
++                        showAttachmentError(app.getString(commonR.string.assist_attachment_unsupported, result.name))
++                    is AssistAttachmentResult.Failed ->
++                        showAttachmentError(app.getString(commonR.string.assist_attachment_failed, result.name))
++                }
++            }
++        }
++    }
++
++    /** The camera or picker could not be opened. */
++    fun onPickAttachmentFailed(message: String) {
++        isPickingAttachment = false
++        showAttachmentError(message)
++    }
++
++    fun onRemoveAttachment(index: Int) {
++        if (index in drafts.indices) drafts.removeAt(index)
++    }
++
++    private fun showAttachmentError(message: String) {
++        // An answer that is still coming in must stay the last message, since it is updated there
++        val index = if (pipelineJob?.isActive == true) _conversation.lastIndex.coerceAtLeast(0) else _conversation.size
++        _conversation.add(index, AssistMessage(message, isInput = false, isError = true))
++    }
+ 
+     /**
+      * Start/stop microphone input for Assist, depending on the current state.
+@@ -508,14 +603,16 @@ class AssistViewModel @VisibleForTesting internal constructor(
+         recorderProactive = proactive == true
+     }
+ 
+-    private fun runAssistPipeline(text: String?) {
++    private fun runAssistPipeline(text: String?, attachments: List<AssistAttachmentDraft> = emptyList()) {
+         val isVoice = text == null
+         stopPlayback()
+         // Nothing will fill what a previous run still going was about to answer
+         _conversation.removeAll { it.isPlaceholder }
+         carNotifier.newRequest()
+ 
+-        val userMessage = text?.let { AssistMessage(it, isInput = true) } ?: AssistMessage.placeholder(isInput = true)
++        val userMessage = text?.let { input ->
++            AssistMessage(input, isInput = true, attachments = attachments.map { it.preview })
++        } ?: AssistMessage.placeholder(isInput = true)
+         _conversation.add(userMessage)
+         val haMessage = AssistMessage.placeholder(isInput = false)
+         if (!isVoice) _conversation.add(haMessage)
+@@ -528,6 +625,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
+             text = text,
+             pipeline = selectedPipeline,
+             wakeWordPhrase = wakeWord,
++            files = attachments.map { it.file },
+         ) { event ->
+             when (event) {
+                 is AssistEvent.Message -> {
+@@ -563,8 +661,8 @@ class AssistViewModel @VisibleForTesting internal constructor(
+                 is AssistEvent.PlaybackFinished,
+                 -> restartInactivityTimer()
+ 
+-                is AssistEvent.ContinueConversation -> if (closingAfterRun) {
+-                    Timber.d("Assist is closing after this run, not listening again")
++                is AssistEvent.ContinueConversation -> if (closingAfterRun || isPickingAttachment) {
++                    Timber.d("Assist is not visible, not listening again")
+                 } else {
+                     onMicrophoneInput(trigger = AssistTrigger.ContinueConversation)
+                 }
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistAttachments.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistAttachments.kt
+new file mode 100644
+index 0000000..a3193a3
+--- /dev/null
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistAttachments.kt
+@@ -0,0 +1,248 @@
++package io.homeassistant.companion.android.assist.ui
++
++import androidx.compose.foundation.Image
++import androidx.compose.foundation.background
++import androidx.compose.foundation.border
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.horizontalScroll
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Row
++import androidx.compose.foundation.layout.fillMaxWidth
++import androidx.compose.foundation.layout.heightIn
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.layout.widthIn
++import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import androidx.compose.material3.DropdownMenu
++import androidx.compose.material3.DropdownMenuItem
++import androidx.compose.material3.Icon
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.layout.ContentScale
++import androidx.compose.ui.res.stringResource
++import androidx.compose.ui.semantics.Role
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.text.style.TextOverflow
++import io.github.timoptr.mdiicons.Mdi
++import io.github.timoptr.mdiicons.generated.CameraOutline
++import io.github.timoptr.mdiicons.generated.Close
++import io.github.timoptr.mdiicons.generated.FileDocumentOutline
++import io.github.timoptr.mdiicons.generated.ImageOutline
++import io.github.timoptr.mdiicons.generated.Plus
++import io.github.timoptr.mdiicons.rememberImageVector
++import io.homeassistant.companion.android.common.R as commonR
++import io.homeassistant.companion.android.common.compose.composable.ButtonVariant
++import io.homeassistant.companion.android.common.compose.composable.HAIconButton
++import io.homeassistant.companion.android.common.compose.composable.HALoading
++import io.homeassistant.companion.android.common.compose.theme.HABorderWidth
++import io.homeassistant.companion.android.common.compose.theme.HADimens
++import io.homeassistant.companion.android.common.compose.theme.HARadius
++import io.homeassistant.companion.android.common.compose.theme.HATextStyle
++import io.homeassistant.companion.android.common.compose.theme.LocalHAColorScheme
++
++private val DRAFT_SIZE = HADimens.SPACE16
++private val DRAFT_FILE_MAX_WIDTH = HADimens.SPACE16 * 3
++private val MESSAGE_IMAGE_MAX_SIZE = HADimens.SPACE16 * 3
++
++/** Where a picture or file to send comes from. */
++enum class AssistAttachmentSource { CAMERA, PHOTOS, FILE }
++
++/**
++ * State of the pictures and files the user is adding to their next message.
++ *
++ * @param drafts added so far
++ * @param isLoading whether a picked file is still being read
++ * @param hasCamera whether the device can take a picture
++ * @param onAdd invoked with where the user wants to pick something from
++ * @param onRemove invoked with the index in [drafts] to remove
++ */
++class AssistAttachmentInput(
++    val drafts: List<AssistAttachment>,
++    val isLoading: Boolean,
++    val hasCamera: Boolean,
++    val onAdd: (AssistAttachmentSource) -> Unit,
++    val onRemove: (Int) -> Unit,
++)
++
++/** The + button with the menu to add a picture or file. */
++@Composable
++internal fun AssistAddAttachmentButton(
++    hasCamera: Boolean,
++    onAdd: (AssistAttachmentSource) -> Unit,
++    modifier: Modifier = Modifier,
++) {
++    val colorScheme = LocalHAColorScheme.current
++    var showMenu by remember { mutableStateOf(false) }
++    Box(modifier = modifier) {
++        HAIconButton(
++            icon = Mdi.Plus.rememberImageVector(),
++            contentDescription = stringResource(commonR.string.assist_attachment_add),
++            onClick = { showMenu = true },
++            variant = ButtonVariant.NEUTRAL,
++        )
++        DropdownMenu(
++            expanded = showMenu,
++            onDismissRequest = { showMenu = false },
++            containerColor = colorScheme.colorSurfaceDefault,
++            shape = RoundedCornerShape(HARadius.XL),
++        ) {
++            AssistAttachmentSource.entries.forEach { source ->
++                if (source == AssistAttachmentSource.CAMERA && !hasCamera) return@forEach
++                val (icon, label) = when (source) {
++                    AssistAttachmentSource.CAMERA -> Mdi.CameraOutline to commonR.string.assist_attachment_camera
++                    AssistAttachmentSource.PHOTOS -> Mdi.ImageOutline to commonR.string.assist_attachment_photos
++                    AssistAttachmentSource.FILE -> Mdi.FileDocumentOutline to commonR.string.assist_attachment_file
++                }
++                DropdownMenuItem(
++                    text = {
++                        Text(
++                            text = stringResource(label),
++                            style = HATextStyle.Body,
++                            color = colorScheme.colorTextPrimary,
++                        )
++                    },
++                    leadingIcon = {
++                        Icon(
++                            imageVector = icon.rememberImageVector(),
++                            contentDescription = null,
++                            tint = colorScheme.colorTextSecondary,
++                        )
++                    },
++                    onClick = {
++                        showMenu = false
++                        onAdd(source)
++                    },
++                )
++            }
++        }
++    }
++}
++
++/** The pictures and files that will go with the next message, each with a button to remove it. */
++@Composable
++internal fun AssistAttachmentDrafts(input: AssistAttachmentInput, modifier: Modifier = Modifier) {
++    val colorScheme = LocalHAColorScheme.current
++    Row(
++        horizontalArrangement = Arrangement.spacedBy(HADimens.SPACE2),
++        verticalAlignment = Alignment.CenterVertically,
++        modifier = modifier
++            .fillMaxWidth()
++            .horizontalScroll(rememberScrollState())
++            .padding(bottom = HADimens.SPACE2),
++    ) {
++        input.drafts.forEachIndexed { index, attachment ->
++            Box {
++                if (attachment.thumbnail != null) {
++                    Image(
++                        bitmap = attachment.thumbnail,
++                        contentDescription = attachment.name,
++                        contentScale = ContentScale.Crop,
++                        modifier = Modifier
++                            .size(DRAFT_SIZE)
++                            .clip(RoundedCornerShape(HARadius.L))
++                            .border(
++                                width = HABorderWidth.S,
++                                color = colorScheme.colorBorderNeutralNormal,
++                                shape = RoundedCornerShape(HARadius.L),
++                            ),
++                    )
++                } else {
++                    AssistFileLabel(
++                        name = attachment.name,
++                        color = colorScheme.colorTextPrimary,
++                        modifier = Modifier
++                            .heightIn(min = DRAFT_SIZE)
++                            .widthIn(max = DRAFT_FILE_MAX_WIDTH)
++                            .background(colorScheme.colorFillPrimaryQuietResting, RoundedCornerShape(HARadius.L))
++                            .padding(start = HADimens.SPACE3, end = HADimens.SPACE8),
++                    )
++                }
++                Box(
++                    contentAlignment = Alignment.Center,
++                    modifier = Modifier
++                        .align(Alignment.TopEnd)
++                        .size(HADimens.SPACE8)
++                        .clip(CircleShape)
++                        .clickable(role = Role.Button) { input.onRemove(index) }
++                        .padding(HADimens.SPACE1)
++                        .background(colorScheme.colorSurfaceDefault, CircleShape),
++                ) {
++                    Icon(
++                        imageVector = Mdi.Close.rememberImageVector(),
++                        contentDescription = stringResource(
++                            commonR.string.assist_attachment_remove,
++                            attachment.name,
++                        ),
++                        tint = colorScheme.colorTextPrimary,
++                        modifier = Modifier.size(HADimens.SPACE4),
++                    )
++                }
++            }
++        }
++        if (input.isLoading) {
++            Box(contentAlignment = Alignment.Center, modifier = Modifier.size(DRAFT_SIZE)) {
++                HALoading(modifier = Modifier.size(HADimens.SPACE6))
++            }
++        }
++    }
++}
++
++/** Pictures and files inside a message of the conversation. */
++@Composable
++internal fun AssistMessageAttachments(
++    attachments: List<AssistAttachment>,
++    contentColor: Color,
++    modifier: Modifier = Modifier,
++) {
++    Column(verticalArrangement = Arrangement.spacedBy(HADimens.SPACE2), modifier = modifier) {
++        attachments.forEach { attachment ->
++            if (attachment.thumbnail != null) {
++                Image(
++                    bitmap = attachment.thumbnail,
++                    contentDescription = attachment.name,
++                    contentScale = ContentScale.Fit,
++                    modifier = Modifier
++                        .widthIn(max = MESSAGE_IMAGE_MAX_SIZE)
++                        .heightIn(max = MESSAGE_IMAGE_MAX_SIZE)
++                        .clip(RoundedCornerShape(HARadius.L)),
++                )
++            } else {
++                AssistFileLabel(name = attachment.name, color = contentColor)
++            }
++        }
++    }
++}
++
++@Composable
++private fun AssistFileLabel(name: String, color: Color, modifier: Modifier = Modifier) {
++    Row(
++        horizontalArrangement = Arrangement.spacedBy(HADimens.SPACE2),
++        verticalAlignment = Alignment.CenterVertically,
++        modifier = modifier,
++    ) {
++        Icon(
++            imageVector = Mdi.FileDocumentOutline.rememberImageVector(),
++            contentDescription = null,
++            tint = color,
++            modifier = Modifier.size(HADimens.SPACE6),
++        )
++        Text(
++            text = name,
++            style = HATextStyle.BodyMedium.copy(textAlign = TextAlign.Start, color = color),
++            maxLines = 2,
++            overflow = TextOverflow.Ellipsis,
++        )
++    }
++}
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistMessage.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistMessage.kt
+index 3664e71..744eb35 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistMessage.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistMessage.kt
+@@ -1,8 +1,22 @@
+ package io.homeassistant.companion.android.assist.ui
+ 
++import androidx.compose.ui.graphics.ImageBitmap
++
+ private const val PLACEHOLDER = "…"
+ 
+-data class AssistMessage(val message: String, val isInput: Boolean, val isError: Boolean = false) {
++/**
++ * A picture or file sent along with a message.
++ *
++ * @param thumbnail the picture, or `null` for a file, which is shown by its [name]
++ */
++data class AssistAttachment(val name: String, val thumbnail: ImageBitmap? = null)
++
++data class AssistMessage(
++    val message: String,
++    val isInput: Boolean,
++    val isError: Boolean = false,
++    val attachments: List<AssistAttachment> = emptyList(),
++) {
+     val isPlaceholder: Boolean
+         get() = message == PLACEHOLDER
+ 
+diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheet.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheet.kt
+index b47290d..a5b61ca 100644
+--- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheet.kt
++++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheet.kt
+@@ -131,6 +131,8 @@ private const val TYPING_DOT_MIN_SCALE = 0.75f
+  * @param onMicrophoneInput Invoked when the user taps the microphone button.
+  * @param onHide Invoked when the user dismisses the sheet.
+  * @param bottomSheetState State of the sheet, exposed so tests can provide an already expanded state.
++ * @param attachmentInput State of the pictures and files to send along, or null when the server does
++ * not support them.
+  * @param initialInputText Initial content of the text input, exposed so screenshots can capture a
+  * filled field.
+  */
+@@ -150,6 +152,7 @@ fun AssistSheet(
+     onHide: () -> Unit,
+     modifier: Modifier = Modifier,
+     bottomSheetState: SheetState = rememberHAModalBottomSheetState(skipPartiallyExpanded = true),
++    attachmentInput: AssistAttachmentInput? = null,
+     initialInputText: String = "",
+ ) {
+     HAModalBottomSheet(
+@@ -169,6 +172,7 @@ fun AssistSheet(
+             onChangeInput = onChangeInput,
+             onTextInput = onTextInput,
+             onMicrophoneInput = onMicrophoneInput,
++            attachmentInput = attachmentInput,
+             initialInputText = initialInputText,
+         )
+     }
+@@ -186,6 +190,7 @@ private fun AssistSheetContent(
+     onChangeInput: () -> Unit,
+     onTextInput: (String) -> Unit,
+     onMicrophoneInput: () -> Unit,
++    attachmentInput: AssistAttachmentInput?,
+     initialInputText: String,
+     modifier: Modifier = Modifier,
+ ) {
+@@ -208,11 +213,15 @@ private fun AssistSheetContent(
+             conversation = conversation,
+             modifier = Modifier.weight(1f, fill = false),
+         )
++        if (attachmentInput != null && (attachmentInput.drafts.isNotEmpty() || attachmentInput.isLoading)) {
++            AssistAttachmentDrafts(input = attachmentInput)
++        }
+         AssistSheetControls(
+             inputMode = inputMode,
+             onChangeInput = onChangeInput,
+             onTextInput = onTextInput,
+             onMicrophoneInput = onMicrophoneInput,
++            attachmentInput = attachmentInput,
+             initialInputText = initialInputText,
+         )
+         Spacer(modifier = Modifier.height(HADimens.SPACE2))
+@@ -386,6 +395,7 @@ private fun AssistSheetControls(
+     onChangeInput: () -> Unit,
+     onTextInput: (String) -> Unit,
+     onMicrophoneInput: () -> Unit,
++    attachmentInput: AssistAttachmentInput?,
+     initialInputText: String,
+     modifier: Modifier = Modifier,
+ ) = Row(verticalAlignment = Alignment.CenterVertically, modifier = modifier.fillMaxWidth()) {
+@@ -398,6 +408,13 @@ private fun AssistSheetControls(
+         return@Row
+     }
+ 
++    if (attachmentInput != null) {
++        AssistAddAttachmentButton(hasCamera = attachmentInput.hasCamera, onAdd = attachmentInput.onAdd)
++    } else if (inputMode == AssistInputMode.VOICE_ACTIVE || inputMode == AssistInputMode.VOICE_INACTIVE) {
++        // Same space, to keep the microphone button centered
++        Spacer(modifier = Modifier.size(HADimens.SPACE12))
++    }
++
+     val focusRequester = remember { FocusRequester() }
+     LaunchedEffect(inputMode) {
+         if (inputMode == AssistInputMode.TEXT || inputMode == AssistInputMode.TEXT_ONLY) {
+@@ -411,6 +428,8 @@ private fun AssistSheetControls(
+             focusRequester = focusRequester,
+             onChangeInput = onChangeInput,
+             onTextInput = onTextInput,
++            hasAttachments = attachmentInput?.drafts?.isNotEmpty() == true,
++            isLoadingAttachment = attachmentInput?.isLoading == true,
+             initialInputText = initialInputText,
+         )
+     } else {
+@@ -428,11 +447,14 @@ private fun RowScope.AssistTextInput(
+     focusRequester: FocusRequester,
+     onChangeInput: () -> Unit,
+     onTextInput: (String) -> Unit,
++    hasAttachments: Boolean,
++    isLoadingAttachment: Boolean,
+     initialInputText: String,
+ ) {
+     var text by rememberSaveable { mutableStateOf(initialInputText) }
++    val hasInput = text.isNotBlank() || hasAttachments
+     val submit = {
+-        if (text.isNotBlank()) {
++        if (hasInput && !isLoadingAttachment) {
+             onTextInput(text)
+             text = ""
+         }
+@@ -448,7 +470,7 @@ private fun RowScope.AssistTextInput(
+         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+         keyboardActions = KeyboardActions(onSend = { submit() }),
+     )
+-    val inputIsSend = text.isNotBlank() || textOnly
++    val inputIsSend = hasInput || isLoadingAttachment || textOnly
+     HAIconButton(
+         icon = if (inputIsSend) {
+             Mdi.Send.rememberImageVector(
+@@ -461,20 +483,19 @@ private fun RowScope.AssistTextInput(
+             if (inputIsSend) commonR.string.assist_send_text else commonR.string.assist_start_listening,
+         ),
+         onClick = {
+-            if (text.isNotBlank()) {
++            if (inputIsSend) {
+                 submit()
+-            } else if (!textOnly) {
++            } else {
+                 onChangeInput()
+             }
+         },
+-        enabled = !textOnly || text.isNotBlank(),
++        enabled = !inputIsSend || (hasInput && !isLoadingAttachment),
+         variant = ButtonVariant.PRIMARY,
+     )
+ }
+ 
+ @Composable
+ private fun RowScope.AssistVoiceInput(isActive: Boolean, onChangeInput: () -> Unit, onMicrophoneInput: () -> Unit) {
+-    Spacer(modifier = Modifier.size(HADimens.SPACE12))
+     Spacer(modifier = Modifier.weight(0.5f))
+     AssistMicrophoneButton(isActive = isActive, onClick = onMicrophoneInput)
+     Spacer(modifier = Modifier.weight(0.5f))
+@@ -623,10 +644,17 @@ private fun SpeechBubble(
+                     if (isPlaceholder) {
+                         TypingIndicator(color = contentColor)
+                     } else {
+-                        Text(
+-                            text = message.message,
+-                            style = HATextStyle.Body.copy(textAlign = TextAlign.Start, color = contentColor),
+-                        )
++                        Column(verticalArrangement = Arrangement.spacedBy(HADimens.SPACE2)) {
++                            if (message.attachments.isNotEmpty()) {
++                                AssistMessageAttachments(message.attachments, contentColor = contentColor)
++                            }
++                            if (message.message.isNotBlank() || message.attachments.isEmpty()) {
++                                Text(
++                                    text = message.message,
++                                    style = HATextStyle.Body.copy(textAlign = TextAlign.Start, color = contentColor),
++                                )
++                            }
++                        }
+                     }
+                 }
+             }
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistAttachmentReaderTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistAttachmentReaderTest.kt
+new file mode 100644
+index 0000000..49eaf76
+--- /dev/null
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistAttachmentReaderTest.kt
+@@ -0,0 +1,69 @@
++package io.homeassistant.companion.android.assist
++
++import android.content.Context
++import android.net.Uri
++import androidx.test.core.app.ApplicationProvider
++import dagger.hilt.android.testing.HiltTestApplication
++import java.io.File
++import kotlinx.coroutines.test.StandardTestDispatcher
++import kotlinx.coroutines.test.TestScope
++import kotlinx.coroutines.test.runTest
++import org.junit.Test
++import org.junit.jupiter.api.Assertions.assertArrayEquals
++import org.junit.jupiter.api.Assertions.assertEquals
++import org.junit.jupiter.api.Assertions.assertNull
++import org.junit.jupiter.api.Assertions.assertTrue
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.annotation.Config
++
++@RunWith(RobolectricTestRunner::class)
++@Config(application = HiltTestApplication::class)
++class AssistAttachmentReaderTest {
++
++    private val context: Context = ApplicationProvider.getApplicationContext()
++
++    private suspend fun TestScope.read(name: String, content: ByteArray): AssistAttachmentResult {
++        val file = File(context.cacheDir, name).apply { writeBytes(content) }
++        return AssistAttachmentReader(context, StandardTestDispatcher(testScheduler)).read(Uri.fromFile(file))
++    }
++
++    @Test
++    fun `Given a PDF when reading then it is sent unchanged`() = runTest {
++        val content = "%PDF-1.7 ".encodeToByteArray() + byteArrayOf(0, -1, 5)
++
++        val draft = (read("manual.pdf", content) as AssistAttachmentResult.Ready).draft
++
++        assertEquals("application/pdf", draft.file.mimeType)
++        assertArrayEquals(content, draft.file.content)
++        assertEquals("manual.pdf", draft.preview.name)
++        assertNull(draft.preview.thumbnail)
++    }
++
++    @Test
++    fun `Given UTF-8 content with an unknown extension when reading then it is text`() = runTest {
++        val result = read("config.xyz", "température: 21°".encodeToByteArray())
++
++        assertEquals("text/plain", (result as AssistAttachmentResult.Ready).draft.file.mimeType)
++    }
++
++    @Test
++    fun `Given binary content when reading then it is unsupported`() = runTest {
++        assertEquals(
++            AssistAttachmentResult.Unsupported("letter.docx"),
++            read("letter.docx", byteArrayOf(0x50, 0x4B, 3, 4, 0, -1)),
++        )
++    }
++
++    @Test
++    fun `Given a file over the limit when reading then it is too large`() = runTest {
++        assertEquals(AssistAttachmentResult.TooLarge("big.txt"), read("big.txt", ByteArray(MAX_ATTACHMENT_BYTES + 1) { 65 }))
++    }
++
++    @Test
++    fun `Given a file that is gone when reading then it failed`() = runTest {
++        val reader = AssistAttachmentReader(context, StandardTestDispatcher(testScheduler))
++
++        assertTrue(reader.read(Uri.fromFile(File(context.cacheDir, "gone.txt"))) is AssistAttachmentResult.Failed)
++    }
++}
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+index 7ad9574..03ed3a0 100644
+--- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
+@@ -2,12 +2,15 @@ package io.homeassistant.companion.android.assist
+ 
+ import android.app.Application
+ import android.content.pm.PackageManager
++import android.net.Uri
+ import app.cash.turbine.test
+ import io.homeassistant.companion.android.assist.service.WakeWordCommand
+ import io.homeassistant.companion.android.assist.service.WakeWordListeningUseCase
++import io.homeassistant.companion.android.assist.ui.AssistAttachment
+ import io.homeassistant.companion.android.common.assist.AssistAudioStrategy
+ import io.homeassistant.companion.android.common.assist.AssistChimeUseCase
+ import io.homeassistant.companion.android.common.assist.AssistViewModelBase
++import io.homeassistant.companion.android.common.data.integration.AssistFile
+ import io.homeassistant.companion.android.common.data.integration.IntegrationRepository
+ import io.homeassistant.companion.android.common.data.servers.ServerConnectionStateProvider
+ import io.homeassistant.companion.android.common.data.servers.ServerManager
+@@ -41,6 +44,7 @@ import io.mockk.every
+ import io.mockk.mockk
+ import io.mockk.unmockkAll
+ import io.mockk.verify
++import java.io.IOException
+ import java.net.URL
+ import kotlin.time.Duration.Companion.seconds
+ import kotlinx.coroutines.CompletableDeferred
+@@ -83,6 +87,7 @@ class AssistViewModelTest {
+     private val integrationRepository: IntegrationRepository = mockk(relaxed = true)
+     private val chimeUseCase: AssistChimeUseCase = mockk(relaxed = true)
+     private val wakeWordListeningUseCase = WakeWordListeningUseCase()
++    private val attachmentReader: AssistAttachmentReader = mockk()
+ 
+     private lateinit var viewModel: AssistViewModel
+ 
+@@ -151,6 +156,7 @@ class AssistViewModelTest {
+             audioUrlPlayer = audioUrlPlayer,
+             chimeUseCase = chimeUseCase,
+             wakeWordListeningUseCase = wakeWordListeningUseCase,
++            attachmentReader = attachmentReader,
+             application = application,
+             initialAudioStrategy = audioStrategy,
+             audioDispatcher = audioDispatcher,
+@@ -765,6 +771,131 @@ class AssistViewModelTest {
+         }
+     }
+ 
++    @Nested
++    inner class AttachmentsTest {
++
++        private val uri: Uri = mockk()
++
++        private fun draft(name: String = "photo.jpg") = AssistAttachmentDraft(
++            file = AssistFile(name = name, mimeType = "image/jpeg", content = byteArrayOf(1)),
++            preview = AssistAttachment(name),
++        )
++
++        private fun setServerComponents(vararg components: String) {
++            coEvery { webSocketRepository.getConfig() } returns mockk { every { this@mockk.components } returns components.toList() }
++        }
++
++        @Test
++        fun `Given the server has the attachments integration when created then attachments are supported`() = runTest {
++            setServerComponents("assist_pipeline", "assist_attachments")
++            viewModel = createAndInitialize()
++            runCurrent()
++
++            assertTrue(viewModel.supportsAttachments)
++        }
++
++        @Test
++        fun `Given the server lacks the attachments integration when created then attachments are not supported`() = runTest {
++            viewModel = createAndInitialize()
++            runCurrent()
++
++            assertFalse(viewModel.supportsAttachments)
++        }
++
++        @Test
++        fun `Given a picked file when sending without text then it is sent and shown and the draft is cleared`() = runTest {
++            val draft = draft()
++            coEvery { attachmentReader.read(uri) } returns AssistAttachmentResult.Ready(draft)
++            coEvery {
++                integrationRepository.getAssistResponseWithFiles(any(), any(), anyNullable(), anyNullable())
++            } returns MutableSharedFlow()
++            viewModel = createAndInitialize()
++            runCurrent()
++
++            viewModel.onPickAttachment()
++            assertTrue(viewModel.isPickingAttachment)
++            viewModel.onAttachmentsPicked(listOf(uri))
++            assertFalse(viewModel.isPickingAttachment)
++            assertTrue(viewModel.isLoadingAttachment)
++            runCurrent()
++            assertFalse(viewModel.isLoadingAttachment)
++            assertEquals(listOf(draft.preview), viewModel.attachments)
++
++            viewModel.onTextInput("")
++            runCurrent()
++
++            assertTrue(viewModel.attachments.isEmpty())
++            assertEquals(listOf(draft.preview), viewModel.conversation.single { it.isInput }.attachments)
++            coVerify(exactly = 1) {
++                integrationRepository.getAssistResponseWithFiles("", listOf(draft.file), "test-pipeline", null)
++            }
++            coVerify(exactly = 0) { integrationRepository.getAssistResponse(any(), anyNullable(), anyNullable()) }
++        }
++
++        @Test
++        fun `Given an upload that fails when sending then an error replaces the answer`() = runTest {
++            coEvery { attachmentReader.read(uri) } returns AssistAttachmentResult.Ready(draft())
++            coEvery {
++                integrationRepository.getAssistResponseWithFiles(any(), any(), anyNullable(), anyNullable())
++            } throws IOException("timeout")
++            viewModel = createAndInitialize()
++            runCurrent()
++            viewModel.onAttachmentsPicked(listOf(uri))
++            runCurrent()
++
++            viewModel.onTextInput("What is this?")
++            runCurrent()
++
++            assertTrue(viewModel.conversation.last().isError)
++            assertFalse(viewModel.conversation.any { it.isPlaceholder })
++            assertFalse(viewModel.isRunInProgress())
++        }
++
++        @Test
++        fun `Given an unsupported file when picked then an error is shown and nothing is added`() = runTest {
++            coEvery { attachmentReader.read(uri) } returns AssistAttachmentResult.Unsupported("letter.docx")
++            viewModel = createAndInitialize()
++            runCurrent()
++
++            viewModel.onAttachmentsPicked(listOf(uri))
++            runCurrent()
++
++            assertTrue(viewModel.attachments.isEmpty())
++            assertFalse(viewModel.isLoadingAttachment)
++            assertTrue(viewModel.conversation.last().isError)
++        }
++
++        @Test
++        fun `Given more files than allowed when picked then only the allowed number is added`() = runTest {
++            coEvery { attachmentReader.read(uri) } returns AssistAttachmentResult.Ready(draft())
++            viewModel = createAndInitialize()
++            runCurrent()
++
++            viewModel.onAttachmentsPicked(List(MAX_ATTACHMENTS + 1) { uri })
++            runCurrent()
++
++            assertEquals(MAX_ATTACHMENTS, viewModel.attachments.size)
++            assertTrue(viewModel.conversation.last().isError)
++        }
++
++        @Test
++        fun `Given voice mode when adding an attachment then it switches to text mode and cancelling keeps it`() = runTest {
++            coEvery {
++                webSocketRepository.runAssistPipelineForVoice(any(), any(), anyNullable(), anyNullable(), anyNullable())
++            } returns MutableSharedFlow()
++            viewModel = createAndInitialize(hasPermission = true)
++            runCurrent()
++            assertEquals(AssistViewModelBase.AssistInputMode.VOICE_ACTIVE, viewModel.inputMode)
++
++            viewModel.onPickAttachment()
++            viewModel.onAttachmentsPicked(emptyList())
++            runCurrent()
++
++            assertEquals(AssistViewModelBase.AssistInputMode.TEXT, viewModel.inputMode)
++            assertFalse(viewModel.isPickingAttachment)
++        }
++    }
++
+     @Nested
+     inner class ListeningChimeTest {
+ 
+diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheetTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheetTest.kt
+index 2acfc6c..d69348a 100644
+--- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheetTest.kt
++++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/ui/AssistSheetTest.kt
+@@ -67,6 +67,7 @@ class AssistSheetTest {
+         onChangeInput: () -> Unit = {},
+         onTextInput: (String) -> Unit = {},
+         onMicrophoneInput: () -> Unit = {},
++        attachmentInput: AssistAttachmentInput? = null,
+     ) {
+         composeTestRule.setContent {
+             HAThemeForPreview {
+@@ -82,6 +83,7 @@ class AssistSheetTest {
+                     onTextInput = onTextInput,
+                     onMicrophoneInput = onMicrophoneInput,
+                     onHide = {},
++                    attachmentInput = attachmentInput,
+                     bottomSheetState = remember {
+                         SheetState(
+                             skipPartiallyExpanded = true,
+@@ -153,6 +155,80 @@ class AssistSheetTest {
+         }
+     }
+ 
++    private fun attachmentInput(
++        drafts: List<AssistAttachment> = emptyList(),
++        isLoading: Boolean = false,
++        onAdd: (AssistAttachmentSource) -> Unit = {},
++        onRemove: (Int) -> Unit = {},
++    ) = AssistAttachmentInput(drafts, isLoading, hasCamera = true, onAdd = onAdd, onRemove = onRemove)
++
++    @Test
++    fun `Given a server without attachments then the add button is not shown`() {
++        setAssistSheetContent()
++
++        composeTestRule.apply {
++            onNodeWithContentDescription(stringResource(commonR.string.assist_attachment_add)).assertDoesNotExist()
++        }
++    }
++
++    @Test
++    fun `Given voice input when choosing photos from the add menu then onAdd is invoked`() {
++        var source: AssistAttachmentSource? = null
++        setAssistSheetContent(
++            inputMode = AssistInputMode.VOICE_INACTIVE,
++            attachmentInput = attachmentInput(onAdd = { source = it }),
++        )
++
++        composeTestRule.apply {
++            onNodeWithContentDescription(stringResource(commonR.string.assist_attachment_add)).performClick()
++            onNodeWithText(stringResource(commonR.string.assist_attachment_photos)).performClick()
++
++            assertEquals(AssistAttachmentSource.PHOTOS, source)
++        }
++    }
++
++    @Test
++    fun `Given only an attachment when submitting then onTextInput is invoked with an empty text`() {
++        var submittedText: String? = null
++        setAssistSheetContent(
++            onTextInput = { submittedText = it },
++            attachmentInput = attachmentInput(drafts = listOf(AssistAttachment("manual.pdf"))),
++        )
++
++        composeTestRule.apply {
++            onNodeWithText("manual.pdf").assertIsDisplayed()
++            onNodeWithContentDescription(stringResource(commonR.string.assist_send_text)).performClick()
++
++            assertEquals("", submittedText)
++        }
++    }
++
++    @Test
++    fun `Given an attachment when removing it then onRemove is invoked with its index`() {
++        var removed: Int? = null
++        setAssistSheetContent(
++            attachmentInput = attachmentInput(
++                drafts = listOf(AssistAttachment("a.pdf"), AssistAttachment("b.pdf")),
++                onRemove = { removed = it },
++            ),
++        )
++
++        composeTestRule.apply {
++            onNodeWithContentDescription("Remove b.pdf").performClick()
++
++            assertEquals(1, removed)
++        }
++    }
++
++    @Test
++    fun `Given an attachment that is still loading then the send button is disabled`() {
++        setAssistSheetContent(attachmentInput = attachmentInput(isLoading = true))
++
++        composeTestRule.apply {
++            onNodeWithContentDescription(stringResource(commonR.string.assist_send_text)).assertIsNotEnabled()
++        }
++    }
++
+     @Test
+     fun `Given text only input with a blank field then the send button is disabled`() {
+         setAssistSheetContent(inputMode = AssistInputMode.TEXT_ONLY)
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+index cbf8846..669a137 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
+@@ -7,6 +7,7 @@ import androidx.annotation.VisibleForTesting.Companion.PROTECTED
+ import androidx.lifecycle.AndroidViewModel
+ import androidx.lifecycle.viewModelScope
+ import io.homeassistant.companion.android.common.R
++import io.homeassistant.companion.android.common.data.integration.AssistFile
+ import io.homeassistant.companion.android.common.data.servers.ServerManager
+ import io.homeassistant.companion.android.common.data.servers.UrlState
+ import io.homeassistant.companion.android.common.data.websocket.impl.entities.AssistPipelineError
+@@ -168,6 +169,7 @@ abstract class AssistViewModelBase(
+      * @param text input to run an intent pipeline with, or `null` to run a STT pipeline (check if
+      * STT is supported _before_ calling this function)
+      * @param pipeline information about the pipeline, or `null` to use the server's default
++     * @param files files to upload and send along with [text]; ignored for a STT pipeline
+      * @param onEvent callback for events that should be use to update the UI
+      * @return the job collecting the run, active until the run has ended
+      */
+@@ -175,6 +177,7 @@ abstract class AssistViewModelBase(
+         text: String?,
+         pipeline: AssistPipelineResponse?,
+         wakeWordPhrase: String? = null,
++        files: List<AssistFile> = emptyList(),
+         onEvent: (AssistEvent) -> Unit,
+     ): Job {
+         val isVoice = text == null
+@@ -189,6 +192,13 @@ abstract class AssistViewModelBase(
+                         conversationId = conversationId,
+                         wakeWordPhrase = wakeWordPhrase,
+                     )
++                } else if (files.isNotEmpty()) {
++                    serverManager.integrationRepository(selectedServerId).getAssistResponseWithFiles(
++                        text = text,
++                        files = files,
++                        pipelineId = pipeline?.id,
++                        conversationId = conversationId,
++                    )
+                 } else {
+                     serverManager.integrationRepository(selectedServerId).getAssistResponse(
+                         text = text,
+@@ -200,6 +210,10 @@ abstract class AssistViewModelBase(
+                 throw e
+             } catch (e: Exception) {
+                 Timber.e(e, "Failed to start assist pipeline")
++                if (files.isNotEmpty()) {
++                    onEvent(AssistEvent.Message.Error(app.getString(R.string.assist_attachment_upload_failed)))
++                    return@launch
++                }
+                 null
+             }
+ 
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/AssistFile.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/AssistFile.kt
+new file mode 100644
+index 0000000..7542e5e
+--- /dev/null
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/AssistFile.kt
+@@ -0,0 +1,9 @@
++package io.homeassistant.companion.android.common.data.integration
++
++/**
++ * A file sent along with an Assist request.
++ *
++ * @param name file name shown to the conversation agent
++ * @param mimeType type of [content]
++ */
++class AssistFile(val name: String, val mimeType: String, val content: ByteArray)
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/IntegrationRepository.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/IntegrationRepository.kt
+index 2989d7b..25e708f 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/IntegrationRepository.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/IntegrationRepository.kt
+@@ -81,6 +81,20 @@ interface IntegrationRepository {
+         conversationId: String? = null,
+     ): Flow<AssistPipelineEvent>
+ 
++    /**
++     * Uploads [files] and asks Assist to answer [text] about them. Needs the `assist_attachments`
++     * integration on the server.
++     *
++     * @param text may be empty to send only the files
++     * @throws Exception when a file could not be uploaded
++     */
++    suspend fun getAssistResponseWithFiles(
++        text: String,
++        files: List<AssistFile>,
++        pipelineId: String? = null,
++        conversationId: String? = null,
++    ): Flow<AssistPipelineEvent>
++
+     suspend fun getLastUsedPipelineId(): String?
+ 
+     suspend fun getLastUsedPipelineSttSupport(): Boolean
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationRepositoryImpl.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationRepositoryImpl.kt
+index deeec71..5501302 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationRepositoryImpl.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationRepositoryImpl.kt
+@@ -7,6 +7,7 @@ import io.homeassistant.companion.android.common.BuildConfig
+ import io.homeassistant.companion.android.common.data.HomeAssistantVersion
+ import io.homeassistant.companion.android.common.data.LocalStorage
+ import io.homeassistant.companion.android.common.data.integration.Action
++import io.homeassistant.companion.android.common.data.integration.AssistFile
+ import io.homeassistant.companion.android.common.data.integration.DeviceRegistration
+ import io.homeassistant.companion.android.common.data.integration.Entity
+ import io.homeassistant.companion.android.common.data.integration.EntityChange
+@@ -73,6 +74,9 @@ import kotlinx.serialization.json.JsonPrimitive
+ import kotlinx.serialization.json.contentOrNull
+ import okhttp3.HttpUrl
+ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
++import okhttp3.MediaType.Companion.toMediaTypeOrNull
++import okhttp3.MultipartBody
++import okhttp3.RequestBody.Companion.toRequestBody
+ import okhttp3.ResponseBody
+ import retrofit2.HttpException
+ import retrofit2.Response
+@@ -479,6 +483,33 @@ class IntegrationRepositoryImpl @AssistedInject constructor(
+         }
+     }
+ 
++    override suspend fun getAssistResponseWithFiles(
++        text: String,
++        files: List<AssistFile>,
++        pipelineId: String?,
++        conversationId: String?,
++    ): Flow<AssistPipelineEvent> {
++        val fileIds = files.map { uploadFile(it) }
++        return webSocketRepository().runAssistPipelineForFiles(text, fileIds, pipelineId, conversationId)
++    }
++
++    /** Uploads [file] to the server's temporary storage and returns the ID it can be used with once. */
++    private suspend fun uploadFile(file: AssistFile): String {
++        val url = connectionStateProvider().urlFlow().firstUrlOrNull {
++            "Insecure state to upload a file"
++        }?.toHttpUrlOrNull() ?: throw IntegrationException("Unable to upload a file due to missing URL")
++        return integrationService.uploadFile(
++            url.newBuilder().addPathSegments("api/file_upload").build(),
++            serverManager.authenticationRepository(serverId).buildBearerToken(),
++            MultipartBody.Part.createFormData(
++                "file",
++                // The server refuses names that could be a path
++                file.name.replace(Regex("""[/\\]"""), "_"),
++                file.content.toRequestBody(file.mimeType.toMediaTypeOrNull()),
++            ),
++        ).fileId
++    }
++
+     override suspend fun getLastUsedPipelineId(): String? =
+         localStorage.getString("${serverId}_$PREF_LAST_USED_PIPELINE_ID")
+ 
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationService.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationService.kt
+index 98874cc..c7598a3 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationService.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/IntegrationService.kt
+@@ -2,6 +2,7 @@ package io.homeassistant.companion.android.common.data.integration.impl
+ 
+ import io.homeassistant.companion.android.common.data.integration.impl.entities.CheckRateLimits
+ import io.homeassistant.companion.android.common.data.integration.impl.entities.EntityResponse
++import io.homeassistant.companion.android.common.data.integration.impl.entities.FileUploadResponse
+ import io.homeassistant.companion.android.common.data.integration.impl.entities.IntegrationRequest
+ import io.homeassistant.companion.android.common.data.integration.impl.entities.RateLimitRequest
+ import io.homeassistant.companion.android.common.data.integration.impl.entities.RegisterDeviceRequest
+@@ -10,12 +11,15 @@ import io.homeassistant.companion.android.common.data.integration.impl.entities.
+ import io.homeassistant.companion.android.common.data.websocket.impl.entities.GetConfigResponse
+ import kotlinx.serialization.json.JsonObject
+ import okhttp3.HttpUrl
++import okhttp3.MultipartBody
+ import okhttp3.ResponseBody
+ import retrofit2.Response
+ import retrofit2.http.Body
+ import retrofit2.http.GET
+ import retrofit2.http.Header
++import retrofit2.http.Multipart
+ import retrofit2.http.POST
++import retrofit2.http.Part
+ import retrofit2.http.Url
+ 
+ interface IntegrationService {
+@@ -27,6 +31,14 @@ interface IntegrationService {
+         @Body request: RegisterDeviceRequest,
+     ): RegisterDeviceResponse
+ 
++    @Multipart
++    @POST
++    suspend fun uploadFile(
++        @Url url: HttpUrl,
++        @Header("Authorization") auth: String,
++        @Part file: MultipartBody.Part,
++    ): FileUploadResponse
++
+     @GET
+     suspend fun getState(@Url url: HttpUrl, @Header("Authorization") auth: String): EntityResponse
+ 
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/entities/FileUploadResponse.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/entities/FileUploadResponse.kt
+new file mode 100644
+index 0000000..ca57054
+--- /dev/null
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/integration/impl/entities/FileUploadResponse.kt
+@@ -0,0 +1,6 @@
++package io.homeassistant.companion.android.common.data.integration.impl.entities
++
++import kotlinx.serialization.Serializable
++
++@Serializable
++data class FileUploadResponse(val fileId: String)
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/WebSocketRepository.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/WebSocketRepository.kt
+index 1539d04..460034f 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/WebSocketRepository.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/WebSocketRepository.kt
+@@ -175,6 +175,20 @@ interface WebSocketRepository {
+         conversationId: String? = null,
+     ): Flow<AssistPipelineEvent>
+ 
++    /**
++     * Run the Assist pipeline for a text input about uploaded files, through the server's
++     * `assist_attachments` integration
++     * @param text may be empty to send only the files
++     * @param fileIds IDs the server gave the uploaded files
++     * @return a Flow that will emit all events for the pipeline
++     */
++    suspend fun runAssistPipelineForFiles(
++        text: String,
++        fileIds: List<String>,
++        pipelineId: String? = null,
++        conversationId: String? = null,
++    ): Flow<AssistPipelineEvent>
++
+     /**
+      * Run the Assist pipeline for voice input
+      * @return a Flow that will emit all events for the pipeline
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketConstants.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketConstants.kt
+index e87ace6..dea935c 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketConstants.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketConstants.kt
+@@ -8,6 +8,7 @@ internal object WebSocketConstants {
+     const val EVENT_ENTITY_REGISTRY_UPDATED = "entity_registry_updated"
+ 
+     const val SUBSCRIBE_TYPE_ASSIST_PIPELINE_RUN = "assist_pipeline/run"
++    const val SUBSCRIBE_TYPE_ASSIST_ATTACHMENTS_RUN = "assist_attachments/run"
+     const val SUBSCRIBE_TYPE_CAMERA_WEBRTC_OFFER = "camera/webrtc/offer"
+     const val SUBSCRIBE_TYPE_SUBSCRIBE_EVENTS = "subscribe_events"
+     const val SUBSCRIBE_TYPE_SUBSCRIBE_ENTITIES = "subscribe_entities"
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketCoreImpl.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketCoreImpl.kt
+index 147c0c0..b4aa68a 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketCoreImpl.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketCoreImpl.kt
+@@ -15,6 +15,7 @@ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketCo
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.EVENT_DEVICE_REGISTRY_UPDATED
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.EVENT_ENTITY_REGISTRY_UPDATED
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.EVENT_STATE_CHANGED
++import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_ASSIST_ATTACHMENTS_RUN
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_ASSIST_PIPELINE_RUN
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_CAMERA_WEBRTC_OFFER
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_RENDER_TEMPLATE
+@@ -965,7 +966,10 @@ internal class WebSocketCoreImpl(
+                     Timber.w("Received no trigger value for trigger subscription, skipping")
+                     return
+                 }
+-            } else if (subscriptionType == SUBSCRIBE_TYPE_ASSIST_PIPELINE_RUN) {
++            } else if (
++                subscriptionType == SUBSCRIBE_TYPE_ASSIST_PIPELINE_RUN ||
++                subscriptionType == SUBSCRIBE_TYPE_ASSIST_ATTACHMENTS_RUN
++            ) {
+                 val eventType = (response.event as? JsonObject)?.get("type")
+                 if ((eventType as? JsonPrimitive)?.isString == true) {
+                     val eventDataMap = response.event["data"]
+diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImpl.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImpl.kt
+index 3f2b74b..57480eb 100644
+--- a/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImpl.kt
++++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImpl.kt
+@@ -15,6 +15,7 @@ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketCo
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.EVENT_DEVICE_REGISTRY_UPDATED
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.EVENT_ENTITY_REGISTRY_UPDATED
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.EVENT_STATE_CHANGED
++import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_ASSIST_ATTACHMENTS_RUN
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_ASSIST_PIPELINE_RUN
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_CAMERA_WEBRTC_OFFER
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_PUSH_NOTIFICATION_CHANNEL
+@@ -357,6 +358,27 @@ class WebSocketRepositoryImpl internal constructor(
+         conversationId = conversationId,
+     )
+ 
++    override suspend fun runAssistPipelineForFiles(
++        text: String,
++        fileIds: List<String>,
++        pipelineId: String?,
++        conversationId: String?,
++    ): Flow<AssistPipelineEvent> {
++        val data = buildMap {
++            put("text", text)
++            put("file_ids", fileIds)
++            put("conversation_id", conversationId)
++            pipelineId?.let { put("pipeline", it) }
++            webSocketCore.server()?.deviceRegistryId?.let { put("device_id", it) }
++        }
++        return webSocketCore.subscribeTo(
++            SUBSCRIBE_TYPE_ASSIST_ATTACHMENTS_RUN,
++            data,
++            // Same as for a pipeline run, and the server deletes the files once they have been used
++            reconnectPolicy = SubscriptionReconnectPolicy.Complete,
++        )
++    }
++
+     @Suppress("UNCHECKED_CAST")
+     override suspend fun runAssistPipelineForVoice(
+         sampleRate: Int,
+diff --git a/common/src/main/res/values/strings.xml b/common/src/main/res/values/strings.xml
+index 5c4eecf..ece2677 100644
+--- a/common/src/main/res/values/strings.xml
++++ b/common/src/main/res/values/strings.xml
+@@ -1274,6 +1274,18 @@
+     <string name="no_assist_support_conversation">conversation</string>
+     <string name="no_assist_support_assist_pipeline">Assist pipeline</string>
+     <string name="assist">Assist</string>
++    <string name="assist_attachment_add">Add a picture or file</string>
++    <string name="assist_attachment_camera">Camera</string>
++    <string name="assist_attachment_photos">Photos</string>
++    <string name="assist_attachment_file">File</string>
++    <string name="assist_attachment_remove">Remove %1$s</string>
++    <string name="assist_attachment_camera_permission">To take a picture, allow Home Assistant to use the camera</string>
++    <string name="assist_attachment_failed">Couldn\'t open %1$s</string>
++    <string name="assist_attachment_no_app">No app found to do this</string>
++    <string name="assist_attachment_too_large">%1$s is too large, the limit is 10 MB</string>
++    <string name="assist_attachment_too_many">You can add up to %1$d files to a message</string>
++    <string name="assist_attachment_unsupported">%1$s can\'t be used. Add a picture, a PDF or a text file.</string>
++    <string name="assist_attachment_upload_failed">Couldn\'t send the file to Home Assistant, check your connection</string>
+     <string name="assist_car_heard">Heard</string>
+     <string name="assist_car_heard_with">Heard: %1$s</string>
+     <string name="assist_car_channel">Assist in the car</string>
+diff --git a/common/src/test/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImplTest.kt b/common/src/test/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImplTest.kt
+index bc67e85..fd2ff88 100644
+--- a/common/src/test/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImplTest.kt
++++ b/common/src/test/kotlin/io/homeassistant/companion/android/common/data/websocket/impl/WebSocketRepositoryImplTest.kt
+@@ -5,6 +5,7 @@ import io.homeassistant.companion.android.common.data.servers.ServerManager
+ import io.homeassistant.companion.android.common.data.servers.ServerUpdater
+ import io.homeassistant.companion.android.common.data.websocket.SubscriptionReconnectPolicy
+ import io.homeassistant.companion.android.common.data.websocket.WebSocketCore
++import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_ASSIST_ATTACHMENTS_RUN
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_ASSIST_PIPELINE_RUN
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_CAMERA_WEBRTC_OFFER
+ import io.homeassistant.companion.android.common.data.websocket.impl.WebSocketConstants.SUBSCRIBE_TYPE_SUBSCRIBE_ENTITIES
+@@ -292,6 +293,32 @@ class WebSocketRepositoryImplTest {
+         }
+     }
+ 
++    @Test
++    fun `Given uploaded files When running pipeline for files Then it uses the attachments command`() = runTest {
++        val dataSlot = slot<Map<String, Any?>>()
++        coEvery { webSocketCore.server() } returns null
++        coEvery {
++            webSocketCore.subscribeTo<AssistPipelineEvent>(
++                type = SUBSCRIBE_TYPE_ASSIST_ATTACHMENTS_RUN,
++                data = capture(dataSlot),
++                timeout = any(),
++                reconnectPolicy = SubscriptionReconnectPolicy.Complete,
++            )
++        } returns emptyFlow()
++
++        repository.runAssistPipelineForFiles("What is this?", listOf("id1"), "pipeline", "conversation")
++
++        assertEquals(
++            mapOf(
++                "text" to "What is this?",
++                "file_ids" to listOf("id1"),
++                "conversation_id" to "conversation",
++                "pipeline" to "pipeline",
++            ),
++            dataSlot.captured,
++        )
++    }
++
+     @Nested
+     inner class RunAssistPipelineForVoice {
+ 

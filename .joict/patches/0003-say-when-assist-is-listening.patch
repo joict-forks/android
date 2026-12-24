@@ -4,10 +4,10 @@ Subject: [PATCH] Open the microphone during the chime and show when Assist liste
 The microphone now opens while the listening chime plays, so it is ready the moment the chime ends; opening it afterwards lost the first words on a Bluetooth headset. Audio heard during the chime is dropped. While Android Auto is connected, the car screen shows "Listening..." as soon as the first audio after the chime arrives.
 ---
 diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
-index 0e2a5eb..75ce3be 100644
+index 6ac2a42..bdfe983 100644
 --- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
 +++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
-@@ -478,6 +478,7 @@ class AssistViewModel internal constructor(
+@@ -490,6 +490,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
                  beforeRecording = {
                      if (trigger != AssistTrigger.ScreenUi) chimeUseCase.playListeningChimeIfEnabled()
                  },
@@ -45,10 +45,10 @@ index fd89897..1a6fe80 100644
      fun onHeard(text: String) {
          heard = text
 diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
-index 8cd4a6d..1a667e1 100644
+index 0f161a7..7cddea9 100644
 --- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
 +++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
-@@ -34,6 +34,7 @@ import io.mockk.unmockkAll
+@@ -42,6 +42,7 @@ import io.mockk.unmockkAll
  import io.mockk.verify
  import java.net.URL
  import kotlin.time.Duration.Companion.seconds
@@ -56,7 +56,7 @@ index 8cd4a6d..1a667e1 100644
  import kotlinx.coroutines.CoroutineDispatcher
  import kotlinx.coroutines.ExperimentalCoroutinesApi
  import kotlinx.coroutines.awaitCancellation
-@@ -58,6 +59,7 @@ import org.junit.jupiter.api.extension.ExtendWith
+@@ -67,6 +68,7 @@ import org.junit.jupiter.api.extension.ExtendWith
  
  private const val CHIME = "chime"
  private const val CAPTURE = "capture"
@@ -64,7 +64,7 @@ index 8cd4a6d..1a667e1 100644
  
  @OptIn(ExperimentalCoroutinesApi::class)
  @ExtendWith(MainDispatcherJUnit5Extension::class)
-@@ -794,18 +796,64 @@ class AssistViewModelTest {
+@@ -935,18 +937,64 @@ class AssistViewModelTest {
          }
  
          @Test
@@ -113,7 +113,7 @@ index 8cd4a6d..1a667e1 100644
 +                    data = AssistPipelineRunStart(
 +                        pipeline = "test-pipeline",
 +                        language = "en",
-+                        runnerData = mapOf("stt_binary_handler_id" to 42),
++                        runnerData = AssistPipelineRunnerData(sttBinaryHandlerId = 42),
 +                    ),
 +                ),
 +            )
@@ -133,10 +133,10 @@ index 8cd4a6d..1a667e1 100644
  
          @Test
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
-index f8f9838..03e4ff8 100644
+index 921cad2..bc18323 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
-@@ -29,6 +29,7 @@ import kotlin.time.Duration.Companion.seconds
+@@ -28,6 +28,7 @@ import kotlin.time.Duration
  import kotlinx.coroutines.CancellationException
  import kotlinx.coroutines.CompletableDeferred
  import kotlinx.coroutines.CoroutineDispatcher
@@ -144,7 +144,7 @@ index f8f9838..03e4ff8 100644
  import kotlinx.coroutines.Dispatchers
  import kotlinx.coroutines.ExperimentalCoroutinesApi
  import kotlinx.coroutines.Job
-@@ -356,10 +357,17 @@ abstract class AssistViewModelBase(
+@@ -374,10 +375,17 @@ abstract class AssistViewModelBase(
       *
       * @param onError called on the main thread when capturing or sending audio fails. A recording
       * that was stopped or replaced by a new one no longer reports its errors.
@@ -162,9 +162,9 @@ index f8f9838..03e4ff8 100644
 +        onListening: () -> Unit = {},
 +    ) {
          Timber.d("Setting up recorder")
+         clearRecorderState()
          val sttReadyDeferred = CompletableDeferred<Int>()
-         sttReady = sttReadyDeferred
-@@ -373,11 +381,19 @@ abstract class AssistViewModelBase(
+@@ -392,11 +400,19 @@ abstract class AssistViewModelBase(
          producerJob = viewModelScope.launch(audioDispatcher) {
              // A Bluetooth hands-free device that started the session must be listening before the chime
              BluetoothVoiceRoute.awaitReady()
@@ -186,10 +186,10 @@ index f8f9838..03e4ff8 100644
              }
          }.apply {
 diff --git a/common/src/main/res/values/strings.xml b/common/src/main/res/values/strings.xml
-index 26a83b6..dee7993 100644
+index 55a4b56..5c4eecf 100644
 --- a/common/src/main/res/values/strings.xml
 +++ b/common/src/main/res/values/strings.xml
-@@ -1278,6 +1278,8 @@
+@@ -1277,6 +1277,8 @@
      <string name="assist_car_heard">Heard</string>
      <string name="assist_car_heard_with">Heard: %1$s</string>
      <string name="assist_car_channel">Assist in the car</string>

@@ -4,7 +4,7 @@ Subject: [PATCH] Open Assist from the power button when the app is in the backgr
 Long-pressing power with Home Assistant as the default assistant did nothing unless the app had been on screen a few seconds before: the voice session started AssistActivity with Context.startActivity, which Android blocks as a background activity launch (BAL_BLOCK). The session now starts it with VoiceInteractionSession.startAssistantActivity, the API meant for this, and disables its own unused session window. From upstream PR #8090 (fixes #7950).
 ---
 diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSession.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSession.kt
-index faac6482e..5bd76faf4 100644
+index faac648..5bd76fa 100644
 --- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSession.kt
 +++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSession.kt
 @@ -2,11 +2,13 @@ package io.homeassistant.companion.android.assist.service
@@ -73,7 +73,7 @@ index faac6482e..5bd76faf4 100644
          super.onHandleAssist(state)
          Timber.d("onHandleAssist called")
 diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSessionTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSessionTest.kt
-index 9ad315f9d..4e2a2cc2d 100644
+index 9ad315f..4e2a2cc 100644
 --- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSessionTest.kt
 +++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/service/AssistVoiceInteractionSessionTest.kt
 @@ -1,12 +1,20 @@

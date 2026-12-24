@@ -18,10 +18,10 @@ index 3e5bf46..c55c3a3 100644
              <intent-filter>
                  <action android:name="android.intent.action.ASSIST" />
 diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
-index a05dca4..62ace7b 100644
+index c8852b5..19915d1 100644
 --- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
 +++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistActivity.kt
-@@ -238,6 +238,10 @@ class AssistActivity : BaseActivity() {
+@@ -194,6 +194,10 @@ class AssistActivity : BaseActivity() {
      override fun onNewIntent(intent: Intent) {
          super.onNewIntent(intent)
          this.intent = intent
@@ -33,10 +33,10 @@ index a05dca4..62ace7b 100644
  
          val isLocked = getSystemService<KeyguardManager>()?.isKeyguardLocked ?: false
 diff --git a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
-index fc53789..f6940c2 100644
+index 364face..7ad9574 100644
 --- a/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
 +++ b/app/src/test/kotlin/io/homeassistant/companion/android/assist/AssistViewModelTest.kt
-@@ -1024,6 +1024,39 @@ class AssistViewModelTest {
+@@ -1165,6 +1165,39 @@ class AssistViewModelTest {
              assertFalse(viewModel.isRunInProgress())
          }
  
@@ -50,7 +50,7 @@ index fc53789..f6940c2 100644
 +                    data = AssistPipelineRunStart(
 +                        pipeline = "test-pipeline",
 +                        language = "en",
-+                        runnerData = mapOf("stt_binary_handler_id" to 1),
++                        runnerData = AssistPipelineRunnerData(sttBinaryHandlerId = 1),
 +                        ttsOutput = StreamTtsOutputResponse(
 +                            mimeType = "audio/mpeg",
 +                            url = "/api/tts_proxy/stream.mp3",
@@ -77,10 +77,10 @@ index fc53789..f6940c2 100644
          fun `Given the dialog stopped mid-request when the answer asks to continue the conversation then do not listen again`() = runTest {
              viewModel = createAndInitialize(hasPermission = true, fromSystemAssistant = true)
 diff --git a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
-index 44b708d..454eace 100644
+index 8dc9a6d..cbf8846 100644
 --- a/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
 +++ b/common/src/main/kotlin/io/homeassistant/companion/android/common/assist/AssistViewModelBase.kt
-@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.catch
+@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.catch
  import kotlinx.coroutines.flow.emptyFlow
  import kotlinx.coroutines.flow.first
  import kotlinx.coroutines.flow.flatMapLatest
@@ -88,7 +88,7 @@ index 44b708d..454eace 100644
  import kotlinx.coroutines.launch
  import timber.log.Timber
  
-@@ -255,7 +256,12 @@ abstract class AssistViewModelBase(
+@@ -273,7 +274,12 @@ abstract class AssistViewModelBase(
                  stopPlayback()
                  currentPlayAudioJob = viewModelScope.launch {
                      try {

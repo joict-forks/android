@@ -4,12 +4,12 @@ Subject: [PATCH] Show what Assist heard and answered on the Android Auto screen
 While the phone is connected to Android Auto, Assist shows what it heard (the speech-to-text transcript) and then its answer as a car notification, so a misheard command is visible on the car screen. Uses the CarAppExtender route that car_ui push notifications already take; nothing is posted without a car connection.
 ---
 diff --git a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
-index c9a32d3..0e2a5eb 100644
+index 454d306..6ac2a42 100644
 --- a/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
 +++ b/app/src/main/kotlin/io/homeassistant/companion/android/assist/AssistViewModel.kt
-@@ -78,6 +78,14 @@ class AssistViewModel internal constructor(
-         application: Application,
-     ) : this(serverManager, initialAudioStrategy, audioUrlPlayer, chimeUseCase, application, Dispatchers.Default)
+@@ -88,6 +88,14 @@ class AssistViewModel @VisibleForTesting internal constructor(
+         Dispatchers.Default,
+     )
  
 +    /** Mirrors what Assist heard and answered to the Android Auto screen. */
 +    private val carNotifier = CarAssistNotifier(application).also { it.start() }
@@ -19,18 +19,18 @@ index c9a32d3..0e2a5eb 100644
 +        super.onCleared()
 +    }
 +
-     @AssistedFactory
-     interface Factory {
-         fun create(audioStrategy: AssistAudioStrategy): AssistViewModel
-@@ -484,6 +492,7 @@ class AssistViewModel internal constructor(
-     private fun runAssistPipeline(text: String?) {
-         val isVoice = text == null
+     /** Detects the wake word said while the screen is open. */
+     private var wakeWordJob: Job? = null
+ 
+@@ -498,6 +506,7 @@ class AssistViewModel @VisibleForTesting internal constructor(
          stopPlayback()
+         // Nothing will fill what a previous run still going was about to answer
+         _conversation.removeAll { it.isPlaceholder }
 +        carNotifier.newRequest()
  
          val userMessage = text?.let { AssistMessage(it, isInput = true) } ?: AssistMessage.placeholder(isInput = true)
          _conversation.add(userMessage)
-@@ -501,6 +510,11 @@ class AssistViewModel internal constructor(
+@@ -515,6 +524,11 @@ class AssistViewModel @VisibleForTesting internal constructor(
          ) { event ->
              when (event) {
                  is AssistEvent.Message -> {
@@ -158,10 +158,10 @@ index 0000000..fd89897
 +    }
 +}
 diff --git a/common/src/main/res/values/strings.xml b/common/src/main/res/values/strings.xml
-index 980c007..26a83b6 100644
+index ec7e39d..55a4b56 100644
 --- a/common/src/main/res/values/strings.xml
 +++ b/common/src/main/res/values/strings.xml
-@@ -1275,6 +1275,9 @@
+@@ -1274,6 +1274,9 @@
      <string name="no_assist_support_conversation">conversation</string>
      <string name="no_assist_support_assist_pipeline">Assist pipeline</string>
      <string name="assist">Assist</string>
